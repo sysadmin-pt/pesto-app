@@ -1,0 +1,7 @@
+# cargo audit configuration.
+[advisories]
+# quick-xml 0.30.0 is pulled in only on Linux (zbus_xml <- atspi <- accesskit_unix <-
+# egui-winit) and is not compiled for macOS, the only platform Pesto ships for
+# (`cargo tree -i quick-xml@0.30.0 --target aarch64-apple-darwin` prints nothing).
+# Remove these when eframe/egui-winit move to quick-xml >= 0.41, or before any Linux build.
+ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]

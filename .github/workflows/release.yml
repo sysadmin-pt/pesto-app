@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build (for example v0.1.0)
+        required: true
+      draft:
+        description: Keep the release as a draft
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      DRAFT: ${{ inputs.draft == true && 'true' || 'false' }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Validate tag and package version
+        run: |
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "Release tags must look like v1.2.3; got $TAG" >&2; exit 1 ;;
+          esac
+          VERSION="${TAG#v}"
+          PACKAGE_VERSION=$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)
+          if [ "$VERSION" != "$PACKAGE_VERSION" ]; then
+            echo "Tag is $TAG but Cargo.toml version is $PACKAGE_VERSION. Bump Cargo.toml first." >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          case "$VERSION" in
+            *-*) echo "PRERELEASE=true" >> "$GITHUB_ENV" ;;
+            *)   echo "PRERELEASE=false" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Package DMG
+        run: scripts/package-dmg.sh "$VERSION" "$PWD/dist"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Pesto-${{ env.VERSION }}-arm64
+          path: |
+            dist/Pesto-${{ env.VERSION }}-arm64.dmg
+            dist/Pesto-${{ env.VERSION }}-arm64.dmg.sha256
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DMG="dist/Pesto-$VERSION-arm64.dmg"
+          SHA="dist/Pesto-$VERSION-arm64.dmg.sha256"
+          CHECKSUM=$(awk '{print $1}' "$SHA")
+          cat > /tmp/release-notes.md <<EOF
+          Pesto $VERSION — Apple Silicon macOS.
+
+          Independent MIT-licensed Kubernetes desktop workspace in Rust and egui.
+          It uses your installed kubectl and Helm, your kubeconfig and your RBAC.
+          No account, subscription or vendor service is required.
+
+          Install: open the DMG and drag Pesto into Applications.
+
+          This build is locally signed, not Apple notarized. If macOS blocks a
+          downloaded copy, open it, then use System Settings > Privacy & Security
+          > Open Anyway, or run in Terminal:
+          \`sudo xattr -rd com.apple.quarantine /Applications/Pesto.app\`
+          Requires macOS 11+ on Apple Silicon. kubectl and Helm are not bundled;
+          Pesto can download them. Amazon EKS needs no AWS CLI or Granted.
+
+          SHA-256: \`$CHECKSUM\`
+          EOF
+
+          RELEASE_ARGS=(
+            "$TAG" "$DMG" "$SHA"
+            --verify-tag
+            --title "Pesto $VERSION — Apple Silicon"
+            --notes-file /tmp/release-notes.md
+          )
+          if [ "$DRAFT" = "true" ]; then
+            RELEASE_ARGS+=(--draft)
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SHA" --clobber
+            if [ "$DRAFT" = "true" ]; then
+              gh release edit "$TAG" \
+                --title "Pesto $VERSION — Apple Silicon" \
+                --notes-file /tmp/release-notes.md
+            else
+              gh release edit "$TAG" \
+                --title "Pesto $VERSION — Apple Silicon" \
+                --notes-file /tmp/release-notes.md \
+                --draft=false
+            fi
+          else
+            gh release create "${RELEASE_ARGS[@]}"
+          fi

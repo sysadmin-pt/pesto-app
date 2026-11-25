@@ -1,0 +1,13 @@
+/target/
+/dist/
+/settings.json
+/shots/
+/command-tests
+/*.tar.gz
+.DS_Store
+
+/vendor/**/.zig-cache/
+/vendor/**/zig-out/
+
+# Local agent tooling (review worktrees, scratch state)
+.claude/
