@@ -11,3 +11,10 @@
 
 # Local agent tooling (review worktrees, scratch state)
 .claude/
+/.github/agents/
+/.github/hooks/
+/.github/skills/
+
+# Local helpers, kept out of the public repo
+/share-dmg.command
+/mechanics.json
