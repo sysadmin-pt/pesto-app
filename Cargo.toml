@@ -6,7 +6,7 @@ license = "MIT"
 description = "Pesto: independent open-source Kubernetes desktop workspace"
 
 [dependencies]
-eframe = "0.31.1"
+eframe = "0.38.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -21,7 +21,7 @@ zeroize = "1.9.1"
 kube = { version = "5.1.0", default-features = false, features = ["client", "config", "rustls-tls", "ring"] }
 k8s-openapi = { version = "0.29.0", features = ["latest"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
-base64 = "0.22"
+base64 = "0.23"
 
 [patch.crates-io]
 int-enum = { path = "vendor/int-enum-1.2.0" }
