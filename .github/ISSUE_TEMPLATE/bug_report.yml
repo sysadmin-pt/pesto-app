@@ -1,0 +1,52 @@
+name: Bug report
+description: Something in Pesto does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems go through [SECURITY.md](https://github.com/sysadmin-pt/pesto-app/blob/main/SECURITY.md), not public issues.
+        Please remove cluster names, account IDs, hostnames and tokens from anything you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what Pesto did instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open …
+        2. Select …
+        3. …
+    validations:
+      required: true
+  - type: input
+    id: pesto
+    attributes:
+      label: Pesto version
+      description: In Finder, select Pesto.app and choose File > Get Info.
+      placeholder: "0.6.1"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "15.2"
+    validations:
+      required: true
+  - type: input
+    id: cluster
+    attributes:
+      label: Cluster and tools
+      description: Kubernetes version and provider (EKS, kind, k3s, …), and kubectl and Helm versions if relevant.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error messages or command history
+      description: The relevant lines from the command history panel or the error shown.
+      render: text
