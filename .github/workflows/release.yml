@@ -24,7 +24,10 @@ concurrency:
 jobs:
   release:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
+    # Apple signing secrets live in this environment, limited to release tags (and main for
+    # manual runs). With none of them set, the DMG is ad-hoc signed as before.
+    environment: release
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       DRAFT: ${{ inputs.draft == true && 'true' || 'false' }}
@@ -62,8 +65,68 @@ jobs:
       - name: Build
         run: cargo build --locked --release
 
+      - name: Set up Developer ID signing
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          all="$MACOS_CERT_P12$MACOS_CERT_PASSWORD$APPLE_TEAM_ID$ASC_KEY_ID$ASC_ISSUER_ID$ASC_KEY_P8"
+          if [ -z "$all" ]; then
+            echo "No Apple signing secrets: the DMG will be ad-hoc signed and not notarized."
+            echo "NOTARIZED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            if [ -z "${!name}" ]; then
+              echo "Secret $name is missing; set all six Apple signing secrets or none." >&2
+              exit 1
+            fi
+          done
+
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | awk -v team="($APPLE_TEAM_ID)" '/Developer ID Application/ && index($0, team) { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "No Developer ID Application identity for team $APPLE_TEAM_ID in the certificate." >&2
+            exit 1
+          fi
+
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$ASC_KEY_P8" | base64 --decode > "$key"
+          {
+            echo "SIGNING_KEYCHAIN=$keychain"
+            echo "SIGN_IDENTITY=$identity"
+            echo "NOTARY_KEY=$key"
+            echo "NOTARY_KEY_ID=$ASC_KEY_ID"
+            echo "NOTARY_ISSUER=$ASC_ISSUER_ID"
+            echo "NOTARIZED=true"
+          } >> "$GITHUB_ENV"
+
       - name: Package DMG
         run: scripts/package-dmg.sh "$VERSION" "$PWD/dist"
+
+      - name: Remove signing keychain and key
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -81,6 +144,14 @@ jobs:
           DMG="dist/Pesto-$VERSION-arm64.dmg"
           SHA="dist/Pesto-$VERSION-arm64.dmg.sha256"
           CHECKSUM=$(awk '{print $1}' "$SHA")
+          if [ "$NOTARIZED" = "true" ]; then
+            GATEKEEPER_NOTE="Signed with a Developer ID and notarized by Apple."
+          else
+            GATEKEEPER_NOTE="This build is locally signed, not Apple notarized. If macOS blocks a
+          downloaded copy, open it, then use System Settings > Privacy & Security
+          > Open Anyway, or run in Terminal:
+          \`sudo xattr -rd com.apple.quarantine /Applications/Pesto.app\`"
+          fi
           cat > /tmp/release-notes.md <<EOF
           Pesto $VERSION — Apple Silicon macOS.
 
@@ -90,10 +161,8 @@ jobs:
 
           Install: open the DMG and drag Pesto into Applications.
 
-          This build is locally signed, not Apple notarized. If macOS blocks a
-          downloaded copy, open it, then use System Settings > Privacy & Security
-          > Open Anyway, or run in Terminal:
-          \`sudo xattr -rd com.apple.quarantine /Applications/Pesto.app\`
+          $GATEKEEPER_NOTE
+
           Requires macOS 11+ on Apple Silicon. kubectl and Helm are not bundled;
           Pesto can download them. Amazon EKS needs no AWS CLI or Granted.
 
