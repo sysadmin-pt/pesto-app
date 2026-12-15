@@ -23,13 +23,9 @@ Pesto is an early release for Macs with Apple Silicon.
 
 1. Download the latest `.dmg` from the [Releases](../../releases) page.
 2. Open it and drag **Pesto** into **Applications**.
-3. If macOS says it can't verify the app, open **System Settings → Privacy & Security** and choose **Open Anyway**.
+3. Open **Pesto** from Applications.
 
-Prefer the terminal? This removes the download quarantine flag from the app, which has the same effect:
-
-```
-sudo xattr -rd com.apple.quarantine /Applications/Pesto.app
-```
+Pesto is signed with a Developer ID and notarized by Apple, so macOS opens it like any other app you download.
 
 If `kubectl` or `helm` are missing, choose **Set up tools** in the top bar and Pesto downloads them for you. For Amazon EKS, Pesto signs in to AWS profiles (SSO, roles assumed from another profile with MFA, `credential_process` and access keys), lists clusters and imports them itself; neither the AWS CLI nor Granted is needed. Contexts imported with the AWS CLI before keep using it in kubectl until you switch them with **Use Pesto credentials** on the Cloud page.
 
