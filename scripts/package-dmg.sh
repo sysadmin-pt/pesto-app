@@ -1,13 +1,27 @@
 #!/usr/bin/env bash
-# Build a signed (ad-hoc) Apple Silicon DMG from an existing release binary.
+# Build a signed Apple Silicon DMG from an existing release binary.
 # Usage: scripts/package-dmg.sh VERSION [OUTPUT_DIR]
 # BINARY=/path/to/pesto can override target/release/pesto.
+#
+# Signing is ad-hoc unless SIGN_IDENTITY names a Developer ID Application identity in the
+# keychain (its name or SHA-1). With SIGN_IDENTITY, also setting NOTARY_KEY (path to an
+# App Store Connect API key .p8), NOTARY_KEY_ID and NOTARY_ISSUER notarizes and staples the DMG.
 set -euo pipefail
 
 version=${1:?usage: package-dmg.sh VERSION [OUTPUT_DIR]}
 out_dir=${2:-"$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/dist"}
 app_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 binary=${BINARY:-"$app_dir/target/release/pesto"}
+
+sign_identity=${SIGN_IDENTITY:-}
+notarize=false
+if [ -n "${NOTARY_KEY:-}${NOTARY_KEY_ID:-}${NOTARY_ISSUER:-}" ]; then
+  if [ -z "$sign_identity" ] || [ ! -f "${NOTARY_KEY:-}" ] || [ -z "${NOTARY_KEY_ID:-}" ] || [ -z "${NOTARY_ISSUER:-}" ]; then
+    echo "Notarizing needs SIGN_IDENTITY, NOTARY_KEY (an existing .p8 file), NOTARY_KEY_ID and NOTARY_ISSUER." >&2
+    exit 1
+  fi
+  notarize=true
+fi
 
 case "$version" in
   ""|*[!A-Za-z0-9._-]*)
@@ -44,6 +58,7 @@ for spec in "16 16" "32 16@2x" "32 32" "64 32@2x" "128 128" "256 128@2x" "256 25
   sips -z "$size" "$size" "$app_dir/assets/icon.png" --out "$iconset/icon_$name.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/Pesto.icns"
+rm -rf "$iconset"
 
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -62,7 +77,12 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Contents/Info.plist" >/dev/null
-codesign --force --sign - "$bundle" >/dev/null
+if [ -n "$sign_identity" ]; then
+  # Notarization requires the hardened runtime and a secure timestamp.
+  codesign --force --options runtime --timestamp --sign "$sign_identity" "$bundle" >/dev/null
+else
+  codesign --force --sign - "$bundle" >/dev/null
+fi
 codesign --verify --strict "$bundle"
 
 ln -s /Applications "$staging/Applications"
@@ -72,12 +92,18 @@ Pesto — Apple Silicon Mac
 Drag Pesto.app into Applications, then open it from Applications.
 This is an independent MIT-licensed Kubernetes workspace.
 
+NOTES
+if [ "$notarize" != true ]; then
+  cat >> "$staging/READ ME.txt" <<'NOTES'
 This build is locally signed, not Apple notarized. macOS may block a downloaded
 copy. If you trust the sender, try opening it, then use System Settings >
 Privacy & Security > Open Anyway. Do not disable Gatekeeper.
 Or, from Terminal, remove the quarantine flag from this app only:
   sudo xattr -rd com.apple.quarantine /Applications/Pesto.app
 
+NOTES
+fi
+cat >> "$staging/READ ME.txt" <<'NOTES'
 kubectl and Helm are not bundled; Pesto can download them. Amazon EKS needs
 no AWS CLI: Pesto signs in to your AWS profiles itself.
 Rust and Ghostty do not need to be installed. Use your own kubeconfig and login.
@@ -89,5 +115,23 @@ ditto "$bundle" "$out_dir/Pesto.app"
 output="$out_dir/Pesto-$version-arm64.dmg"
 hdiutil create -volname "Pesto" -fs HFS+ -srcfolder "$staging" -format UDZO -ov "$output" >/dev/null
 hdiutil verify "$output" >/dev/null
+if [ -n "$sign_identity" ]; then
+  codesign --force --timestamp --sign "$sign_identity" "$output" >/dev/null
+fi
+if [ "$notarize" = true ]; then
+  # notarytool can exit 0 with an Invalid status, so check the status it reports.
+  result=$(xcrun notarytool submit "$output" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" \
+    --issuer "$NOTARY_ISSUER" --wait --timeout 30m --output-format json)
+  status=$(printf '%s' "$result" | plutil -extract status raw -o - -)
+  if [ "$status" != Accepted ]; then
+    echo "Notarization finished with status: $status" >&2
+    id=$(printf '%s' "$result" | plutil -extract id raw -o - -)
+    xcrun notarytool log "$id" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" >&2 || true
+    exit 1
+  fi
+  xcrun stapler staple "$output" >&2
+  xcrun stapler validate "$output" >&2
+  spctl --assess --type open --context context:primary-signature --verbose "$output" >&2
+fi
 ( cd "$out_dir" && shasum -a 256 "$(basename "$output")" > "$(basename "$output").sha256" )
 echo "$output"

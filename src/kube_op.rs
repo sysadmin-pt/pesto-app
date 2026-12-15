@@ -1,7 +1,7 @@
 //! Cluster reads described once. [`KubeOp::kubectl_args`] is the command the command strip
 //! and history show, the text Copy puts on the clipboard, and what runs when the read goes
 //! through kubectl. A native API path for the same op must answer what that command would.
-use crate::backend::{kube_args, kube_read_args, pod_log_args, resource_args};
+use crate::backend::{kube_args, kube_read_args, pod_log_args, resource_args, ListSelector};
 use crate::backend::{ALL_NAMESPACES, REQUEST_TIMEOUT};
 
 /// Which kubeconfig, context and namespace a call targets. Empty strings mean kubectl's own
@@ -19,6 +19,7 @@ pub enum KubeOp {
     List {
         target: Target,
         resource: &'static str,
+        selector: Option<ListSelector>,
     },
     /// `get <resource>/<name> -o yaml` for the YAML tab.
     Get {
@@ -45,7 +46,16 @@ impl KubeOp {
             Self::List {
                 target: t,
                 resource,
-            } => resource_args(&t.context, &t.config, &t.namespace, resource),
+                selector,
+            } => {
+                let mut args = resource_args(&t.context, &t.config, &t.namespace, resource);
+                match selector {
+                    Some(ListSelector::Labels(s)) => args.push(format!("--selector={s}")),
+                    Some(ListSelector::Fields(s)) => args.push(format!("--field-selector={s}")),
+                    None => {}
+                }
+                args
+            }
             Self::Get {
                 target: t,
                 resource,
@@ -107,6 +117,7 @@ mod tests {
         let list = |config: &str, namespace: &str, resource| {
             line(KubeOp::List {
                 target: target(config, namespace),
+                selector: None,
                 resource,
             })
         };

@@ -24,15 +24,28 @@ concurrency:
 jobs:
   release:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
+    # Apple signing secrets live in this environment, limited to release tags (and main for
+    # manual runs). With none of them set, the DMG is ad-hoc signed as before.
+    environment: release
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       DRAFT: ${{ inputs.draft == true && 'true' || 'false' }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
+      # The signing secrets are loaded in this job, so only ever build a release tag: v* tags
+      # can only be created by admins (tag ruleset). A manual run cannot name a branch, a pull
+      # request ref or a commit, and refs/tags/ makes sure a same-named branch is never used.
+      - name: Check the tag name
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Release tags must look like v1.2.3 or v1.2.3-rc.1; got: $TAG"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: refs/tags/${{ env.TAG }}
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -62,8 +75,105 @@ jobs:
       - name: Build
         run: cargo build --locked --release
 
+      - name: Set up Developer ID signing
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          all="$MACOS_CERT_P12$MACOS_CERT_PASSWORD$APPLE_TEAM_ID$ASC_KEY_ID$ASC_ISSUER_ID$ASC_KEY_P8"
+          if [ -z "$all" ]; then
+            echo "No Apple signing secrets: the DMG will be ad-hoc signed and not notarized."
+            echo "SIGNING=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            if [ -z "${!name}" ]; then
+              echo "Secret $name is missing; set all six Apple signing secrets or none." >&2
+              exit 1
+            fi
+          done
+
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | awk -v team="($APPLE_TEAM_ID)" '/Developer ID Application/ && index($0, team) { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "No Developer ID Application identity for team $APPLE_TEAM_ID in the certificate." >&2
+            exit 1
+          fi
+
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$ASC_KEY_P8" | base64 --decode > "$key"
+          {
+            echo "SIGNING_KEYCHAIN=$keychain"
+            echo "SIGN_IDENTITY=$identity"
+            echo "NOTARY_KEY=$key"
+            echo "NOTARY_KEY_ID=$ASC_KEY_ID"
+            echo "NOTARY_ISSUER=$ASC_ISSUER_ID"
+            echo "SIGNING=true"
+          } >> "$GITHUB_ENV"
+
       - name: Package DMG
         run: scripts/package-dmg.sh "$VERSION" "$PWD/dist"
+
+      # The release is only called notarized when the finished DMG proves it. Manual runs build
+      # an older tag's packaging script, which may sign ad hoc even when the secrets are set,
+      # so this check lives here, in the workflow, not in the script it is checking.
+      - name: Verify signature and notarization
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DMG="dist/Pesto-$VERSION-arm64.dmg"
+          if [ "$SIGNING" != "true" ]; then
+            echo "Signing not configured: publishing as ad-hoc signed, not notarized."
+            echo "NOTARIZED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          fail() { echo "::error::$*"; exit 1; }
+          team_of() { codesign -dv --verbose=2 "$1" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}'; }
+
+          codesign --verify --strict "$DMG" || fail "The DMG signature does not verify."
+          [ "$(team_of "$DMG")" = "$APPLE_TEAM_ID" ] || fail "The DMG is not signed by team $APPLE_TEAM_ID."
+          xcrun stapler validate "$DMG" || fail "The DMG has no valid stapled notarization ticket."
+
+          mount=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$DMG" >/dev/null
+          trap 'hdiutil detach -quiet "$mount" || true' EXIT
+          app="$mount/Pesto.app"
+          codesign --verify --strict --deep "$app" || fail "Pesto.app's signature does not verify."
+          [ "$(team_of "$app")" = "$APPLE_TEAM_ID" ] || fail "Pesto.app is not signed by team $APPLE_TEAM_ID."
+          codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime' || fail "Pesto.app lacks the hardened runtime."
+
+          # Runners may have Gatekeeper assessments turned off; only rely on spctl when they are on.
+          if spctl --status 2>/dev/null | grep -q 'enabled'; then
+            spctl -a -t open --context context:primary-signature -vv "$DMG" 2>&1 | tee /dev/stderr \
+              | grep -q 'source=Notarized Developer ID' || fail "Gatekeeper does not accept the DMG as notarized."
+          fi
+          echo "Verified: Developer ID signature from $APPLE_TEAM_ID, hardened runtime, stapled notarization."
+          echo "NOTARIZED=true" >> "$GITHUB_ENV"
+
+      - name: Remove signing keychain and key
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -81,6 +191,14 @@ jobs:
           DMG="dist/Pesto-$VERSION-arm64.dmg"
           SHA="dist/Pesto-$VERSION-arm64.dmg.sha256"
           CHECKSUM=$(awk '{print $1}' "$SHA")
+          if [ "$NOTARIZED" = "true" ]; then
+            GATEKEEPER_NOTE="Signed with a Developer ID and notarized by Apple."
+          else
+            GATEKEEPER_NOTE="This build is locally signed, not Apple notarized. If macOS blocks a
+          downloaded copy, open it, then use System Settings > Privacy & Security
+          > Open Anyway, or run in Terminal:
+          \`sudo xattr -rd com.apple.quarantine /Applications/Pesto.app\`"
+          fi
           cat > /tmp/release-notes.md <<EOF
           Pesto $VERSION — Apple Silicon macOS.
 
@@ -90,10 +208,8 @@ jobs:
 
           Install: open the DMG and drag Pesto into Applications.
 
-          This build is locally signed, not Apple notarized. If macOS blocks a
-          downloaded copy, open it, then use System Settings > Privacy & Security
-          > Open Anyway, or run in Terminal:
-          \`sudo xattr -rd com.apple.quarantine /Applications/Pesto.app\`
+          $GATEKEEPER_NOTE
+
           Requires macOS 11+ on Apple Silicon. kubectl and Helm are not bundled;
           Pesto can download them. Amazon EKS needs no AWS CLI or Granted.
 

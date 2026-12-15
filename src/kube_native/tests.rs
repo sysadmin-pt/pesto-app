@@ -101,6 +101,7 @@ fn kubeconfig(dir: &Dir, server: &str, user: &str) -> String {
 }
 fn list(config: &str, namespace: &str, resource: &'static str) -> KubeOp {
     KubeOp::List {
+        selector: None,
         target: Target {
             config: config.into(),
             context: "dev".into(),
@@ -118,7 +119,10 @@ fn pod_list(names: &[&str], next: &str) -> String {
         .to_string()
 }
 fn run(op: &KubeOp) -> Result<String, String> {
-    prepare(op)?.run(&AtomicBool::new(false), &AwsEnv::default())
+    match prepare(op)?.run(&AtomicBool::new(false), &AwsEnv::default())? {
+        JobOutput::Text(text) => Ok(text),
+        _ => panic!("expected a resource list"),
+    }
 }
 
 #[test]
@@ -172,6 +176,131 @@ fn lists_every_page_with_the_token_and_kubectl_shape() {
     assert!(seen[0].0.contains("limit=500"), "{seen:?}");
     assert!(seen[1].0.contains("continue=next-page"));
     assert!(seen.iter().all(|(_, auth)| auth == "Bearer secret-token"));
+}
+
+#[test]
+fn overview_reads_native_metrics_and_joins_allocatable_by_node_name() {
+    let dir = Dir::new("overview-metrics");
+    let (url, seen) = serve(|line, _| {
+        let items = if line.starts_with("GET /api/v1/nodes?") {
+            json!([
+                {"metadata":{"name":"new"}},
+                {"metadata":{"name":"worker"},"status":{
+                    "capacity":{"cpu":"8","memory":"8Gi"},
+                    "allocatable":{"cpu":"2","memory":"4Gi"}
+                }}
+            ])
+        } else if line.starts_with("GET /apis/metrics.k8s.io/v1beta1/nodes?") {
+            json!([{"metadata":{"name":"worker"},"usage":{"cpu":"501000000n","memory":"1Gi"}}])
+        } else if line.starts_with("GET /apis/metrics.k8s.io/v1beta1/namespaces/web/pods?") {
+            json!([{"metadata":{"namespace":"web","name":"api"},"containers":[
+                {"usage":{"cpu":"500u","memory":"512Ki"}},
+                {"usage":{"cpu":"500000n","memory":"1536Ki"}}
+            ]}])
+        } else {
+            json!([])
+        };
+        Some((200, json!({"items":items}).to_string()))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = app_on(&config);
+    app.refresh_usage();
+    let start = Instant::now();
+    while app.jobs.busy() && start.elapsed() < Duration::from_secs(5) {
+        app.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.usage.loaded);
+    assert_eq!(app.usage.nodes.len(), 2, "{:?}", app.usage.error);
+    assert_eq!(app.usage.nodes[0].cpu_pct, None);
+    let worker = &app.usage.nodes[1];
+    assert_eq!(worker.cpu_millis, Some(501.));
+    assert_eq!(worker.cpu_pct, Some(25.));
+    assert_eq!(worker.mem_pct, Some(25.));
+    assert_eq!(app.usage.pods.len(), 1, "{:?}", app.usage.pods_error);
+    let pod = &app.usage.pods[0];
+    assert_eq!(pod.namespace, "web");
+    assert_eq!((pod.cpu_millis, pod.mem_mib), (1., 2.));
+    assert_eq!(lock(&seen).len(), 3);
+    let history = app.jobs.history();
+    assert!(history[0].display().contains("top nodes --no-headers"));
+    assert_eq!(
+        history[0].api.as_deref(),
+        Some("GET /apis/metrics.k8s.io/v1beta1/nodes\nGET /api/v1/nodes")
+    );
+    assert!(history[1].display().contains("top pods --no-headers"));
+    assert_eq!(
+        history[1].api.as_deref(),
+        Some("GET /apis/metrics.k8s.io/v1beta1/namespaces/web/pods")
+    );
+}
+
+#[test]
+fn native_metrics_keep_namespace_scope_and_distinguish_missing_from_forbidden() {
+    let dir = Dir::new("metrics-errors");
+    let (url, _) = serve(|line, _| {
+        let code = if line.contains("/namespaces/") {
+            403
+        } else if line.contains("/nodes?") {
+            503
+        } else {
+            404
+        };
+        Some((
+            code,
+            json!({"kind":"Status","apiVersion":"v1","status":"Failure","code":code,
+            "reason":"Forbidden","message":"access denied"})
+            .to_string(),
+        ))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let top = |ns: &str, nodes| {
+        prepare(&KubeOp::Top {
+            target: Target {
+                context: "dev".into(),
+                config: config.clone(),
+                namespace: ns.into(),
+            },
+            nodes,
+        })
+        .unwrap()
+    };
+    let error = |p: Prepared| {
+        p.run(&AtomicBool::new(false), &AwsEnv::default())
+            .unwrap_err()
+    };
+    let all = top(ALL_NAMESPACES, false);
+    assert_eq!(all.request_line(), "GET /apis/metrics.k8s.io/v1beta1/pods");
+    assert_eq!(error(all), "error: Metrics API not available");
+    assert_eq!(error(top("web", true)), "error: Metrics API not available");
+    let default = top("", false);
+    assert_eq!(
+        default.request_line(),
+        "GET /apis/metrics.k8s.io/v1beta1/namespaces/default/pods"
+    );
+    assert_eq!(
+        error(default),
+        "Error from server (Forbidden): access denied"
+    );
+}
+
+#[test]
+fn metrics_fall_back_to_top_when_disabled_or_unsupported() {
+    let dir = Dir::new("top-fallback");
+    let config = dir.0.join("missing").to_string_lossy().into_owned();
+    for enabled in [false, true] {
+        let mut app = app_on(&config);
+        app.settings.api_reads = enabled;
+        app.namespace = ALL_NAMESPACES.into();
+        app.refresh_usage();
+        app.jobs.cancel_views();
+        let history = app.jobs.history();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|r| r.api.is_none()));
+        assert!(history[0].display().ends_with("top nodes --no-headers"));
+        assert!(history[1].display().ends_with("top pods --no-headers -A"));
+        assert_eq!(app.api_fallback_noted.contains("dev"), enabled);
+    }
 }
 
 #[test]
@@ -447,16 +576,6 @@ fn unsupported_setups_fall_back_to_kubectl() {
     let always = "    exec:\n      command: x\n      interactiveMode: Always";
     assert!(reason(always).contains("terminal"));
     let config = kubeconfig(&dir, "http://127.0.0.1:9", "    token: t");
-    let get = KubeOp::Get {
-        target: Target {
-            config: config.clone(),
-            context: "dev".into(),
-            namespace: "web".into(),
-        },
-        resource: "pods",
-        name: "a".into(),
-    };
-    assert!(prepare(&get).is_err());
     assert!(prepare(&list("/a:/b", "web", "pods")).is_err());
     assert!(prepare(&list(
         &dir.0.join("missing").to_string_lossy(),
@@ -556,4 +675,242 @@ fn pesto_eks_tokens_are_accepted() {
     let issued = parse_credential(&output).unwrap();
     assert!(issued.token.unwrap().starts_with("k8s-aws-v1."));
     assert_eq!(issued.expires, Some(1_795_512_673 + 14 * 60));
+}
+
+fn get(config: &str, namespace: &str, resource: &'static str, name: &str) -> KubeOp {
+    KubeOp::Get {
+        target: Target {
+            config: config.into(),
+            context: "dev".into(),
+            namespace: namespace.into(),
+        },
+        resource,
+        name: name.into(),
+    }
+}
+
+#[test]
+fn yaml_tab_uses_selected_namespace_and_kubectl_order() {
+    let dir = Dir::new("yaml");
+    let (url, seen) = serve(|_, _| {
+        let body = r#"{
+            "kind":"ConfigMap",
+            "metadata":{"name":"demo","namespace":"web","managedFields":[{"manager":"test"}],
+                        "creationTimestamp":"2026-01-01T00:00:00Z"},
+            "apiVersion":"v1",
+            "data":{"key10":"ok","key2":"yes","date":"2026-01-01",
+                    "lines":"one\ntwo\n","number":"010","on":"false"}
+        }"#;
+        Some((200, body.into()))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = app_on(&config);
+    app.namespace = ALL_NAMESPACES.into();
+    app.page = crate::Page::Resource("configmaps");
+    app.selected = Some(json!({"metadata":{"name":"demo","namespace":"web"}}));
+    app.fetch_yaml();
+    let start = Instant::now();
+    while app.detail_loading && start.elapsed() < Duration::from_secs(5) {
+        app.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.detail_error.is_empty(), "{}", app.detail_error);
+    // kubectl get configmaps/demo -o yaml against the same fixture.
+    assert_eq!(
+        app.detail,
+        r#"apiVersion: v1
+data:
+  date: "2026-01-01"
+  key2: "yes"
+  key10: ok
+  lines: |
+    one
+    two
+  number: "010"
+  "on": "false"
+kind: ConfigMap
+metadata:
+  creationTimestamp: "2026-01-01T00:00:00Z"
+  name: demo
+  namespace: web
+"#
+    );
+    let record = app.jobs.history()[0].clone();
+    assert!(record
+        .display()
+        .contains("-n web get configmaps/demo -o yaml"));
+    let path = "GET /api/v1/namespaces/web/configmaps/demo";
+    assert_eq!(record.api.as_deref(), Some(path));
+    let calls = lock(&seen);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.starts_with(path));
+    assert_eq!(calls[0].1, "Bearer t");
+}
+
+#[test]
+fn object_yaml_round_trips_in_the_editor() {
+    let object = json!({
+        "apiVersion":"v1", "kind":"Pod", "metadata":{"name":"demo"},
+        "spec":{
+            "containers":[{
+                "name":"web",
+                "args":["0b11","off","a: b","*alias","", "true","a\n\n","  indented\n","é",
+                        "one\ntwo","a\nb\n","x\r\ny","x\u{2028}z"],
+                "env":[], "resources":{}
+            }],
+            "enabled":false, "count":3, "empty":null, "metadata":{"managedFields":"keep"}
+        }
+    });
+    let yaml = yaml::render(&object.to_string()).unwrap();
+    assert_eq!(crate::manifest::parse(&yaml).unwrap(), object, "{yaml}");
+    for bad in ["not-json", r#"{"data":{"secret":"private"}}"#] {
+        assert!(!yaml::render(bad).unwrap_err().contains("private"));
+    }
+}
+
+#[test]
+fn pods_tab_keeps_scope_and_selectors_on_every_page() {
+    let dir = Dir::new("pods-tab");
+    let (url, seen) = serve(|line, _| {
+        Some(if line.contains("continue=") {
+            (200, pod_list(&["second"], ""))
+        } else {
+            (200, pod_list(&["first"], "more"))
+        })
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = app_on(&config);
+    for (resource, selected, path, selector, flag) in [
+        (
+            "namespaces",
+            json!({"metadata":{"name":"other"}}),
+            "/api/v1/namespaces/other/pods",
+            "",
+            "",
+        ),
+        (
+            "nodes",
+            json!({"metadata":{"name":"worker-01"}}),
+            "/api/v1/pods",
+            "fieldSelector=spec.nodeName%3Dworker-01",
+            "--field-selector=spec.nodeName=worker-01",
+        ),
+        (
+            "services",
+            json!({"metadata":{"namespace":"other"},"spec":{"selector":{"app":"api"}}}),
+            "/api/v1/namespaces/other/pods",
+            "labelSelector=app%3Dapi",
+            "--selector=app=api",
+        ),
+        (
+            "deployments",
+            json!({"metadata":{"namespace":"other"},"spec":{"selector":{"matchExpressions":[{"key":"tier","operator":"In","values":["a","b"]}]}}}),
+            "/api/v1/namespaces/other/pods",
+            "labelSelector=tier+in+%28a%2Cb%29",
+            "--selector=tier in (a,b)",
+        ),
+    ] {
+        app.page = crate::Page::Resource(resource);
+        app.selected = Some(selected);
+        app.fetch_pods();
+        let record = app.jobs.history().last().unwrap();
+        let api = record.api.as_deref().expect("native request");
+        assert!(
+            api.starts_with(&format!("GET {path}")) && api.contains(selector),
+            "{api}"
+        );
+        let mut expected = backend::resource_args(
+            "dev",
+            &config,
+            if resource == "nodes" {
+                ALL_NAMESPACES
+            } else {
+                "other"
+            },
+            "pods",
+        );
+        if !flag.is_empty() {
+            expected.push(flag.to_owned());
+        }
+        assert_eq!(record.args, expected);
+        let start = Instant::now();
+        while app.pod_list_loading && start.elapsed() < Duration::from_secs(5) {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.pod_list_loading);
+        assert_eq!(app.pod_list.len(), 2, "{}", app.pod_list_error);
+        let requests = std::mem::take(&mut *lock(&seen));
+        assert_eq!(requests.len(), 2);
+        for (line, _) in requests {
+            assert!(line.starts_with(&format!("GET {path}?")), "{line}");
+            assert!(line.contains(selector), "{line}");
+            assert_eq!(line.contains("Selector="), !selector.is_empty());
+        }
+    }
+}
+
+#[test]
+fn single_object_paths_and_setup_fallback() {
+    let dir = Dir::new("get");
+    let config = kubeconfig(&dir, "http://127.0.0.1:9", "    token: t");
+    assert_eq!(
+        prepare(&get(&config, "web", "clusterroles", "system:node"))
+            .unwrap()
+            .request_line(),
+        "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/system:node"
+    );
+    for name in ["", ".", "..", "a/b", "a?b", "a#b", "%20"] {
+        assert!(prepare(&get(&config, "web", "pods", name)).is_err());
+    }
+    assert!(prepare(&get(&config, ALL_NAMESPACES, "pods", "a")).is_err());
+    let config = kubeconfig(
+        &dir,
+        "http://127.0.0.1:9",
+        "    auth-provider:\n      name: oidc",
+    );
+    assert!(prepare(&get(&config, "web", "pods", "a"))
+        .err()
+        .unwrap()
+        .contains("auth-provider"));
+}
+
+#[test]
+fn missing_object_returns_the_server_error_once() {
+    let dir = Dir::new("missing-object");
+    let (url, seen) = serve(|_, _| {
+        let body = json!({"apiVersion":"v1","kind":"Status","status":"Failure",
+            "reason":"NotFound","message":"node missing","code":404});
+        Some((404, body.to_string()))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    assert_eq!(
+        run(&get(&config, "web", "nodes", "node-1")).unwrap_err(),
+        "Error from server (NotFound): node missing"
+    );
+    let calls = lock(&seen);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.starts_with("GET /api/v1/nodes/node-1 "));
+}
+
+#[test]
+fn pods_tab_keeps_the_kubectl_filter_when_native_reads_are_off_or_unavailable() {
+    // An explicit missing file prevents kubectl from using the user's own context.
+    let dir = Dir::new("pods-fallback");
+    let config = dir.0.join("missing").to_string_lossy().into_owned();
+    for enabled in [false, true] {
+        let mut app = app_on(&config);
+        app.settings.api_reads = enabled;
+        app.page = crate::Page::Resource("services");
+        app.selected =
+            Some(json!({"metadata":{"namespace":"other"},"spec":{"selector":{"app":"api"}}}));
+        app.fetch_pods();
+        app.jobs.cancel_views();
+        let record = &app.jobs.history()[0];
+        assert!(record.api.is_none());
+        let mut expected = backend::resource_args("dev", &config, "other", "pods");
+        expected.push("--selector=app=api".into());
+        assert_eq!(record.args, expected);
+        assert_eq!(app.api_fallback_noted.contains("dev"), enabled);
+    }
 }

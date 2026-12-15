@@ -1160,14 +1160,15 @@ impl App {
                         if ui
                             .checkbox(
                                 &mut self.settings.api_reads,
-                                "Read resource lists through the Kubernetes API",
+                                "Read resource lists and YAML through the Kubernetes API",
                             )
                             .changed()
                         {
                             self.api_fallback_noted.clear();
                             self.save();
                         }
-                        ui.label(RichText::new("Experimental. Resource pages and the namespace list are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
+                        ui.label(RichText::new("Overview charts use the Metrics API when this setting is enabled.").size(12.).color(INK_FAINT));
+                        ui.label(RichText::new("Experimental. Resource pages, object YAML, the namespace list and the Pods tab are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
                         }
                         SettingsTab::Eks => {
                         eyebrow(ui, "Amazon EKS");
@@ -1391,6 +1392,18 @@ impl App {
         }
     }
     fn mfa_prompt_window(&mut self, ctx: &egui::Context) {
+        if let Some(requests) = &self.mfa_requests {
+            match requests.try_recv() {
+                Ok(request) => {
+                    self.mfa_requests = None;
+                    self.mfa_prompt = Some(MfaPrompt::new(&self.cloud.signing_in, request));
+                    self.cloud.status = "Waiting for MFA code…".into();
+                    self.say("Enter your MFA code in the window that opened.");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.mfa_requests = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(mut prompt) = self.mfa_prompt.take() else {
             return;
         };
@@ -1405,7 +1418,7 @@ impl App {
                 .color(INK_DIM),
             );
             ui.label(
-                RichText::new(&prompt.serial)
+                RichText::new(&prompt.request.serial)
                     .monospace()
                     .size(11.)
                     .color(INK_FAINT),
@@ -1436,15 +1449,25 @@ impl App {
             ctx.request_repaint();
         }
         if let Some(code) = go.then(|| mfa_code(&prompt.code)).flatten() {
-            self.mfa_code = Some((prompt.profile, code));
-            self.aws_sign_in();
+            let _ = prompt.request.reply.send(code);
+            self.cloud.status = "Signing in…".into();
+            self.note(self.cloud.status.clone());
         } else if open {
             self.mfa_prompt = Some(prompt);
         } else {
-            // Closed without a code: nothing waits for this sign-in any more.
-            self.cloud.resume = None;
-            self.cloud.console_after = None;
+            self.cancel_mfa();
         }
+    }
+    fn cancel_mfa(&mut self) {
+        self.jobs.cancel(JobKind::is_sign_in);
+        self.cloud.signing_in.clear();
+        self.cloud.resume = None;
+        self.cloud.console_after = None;
+        if matches!(aws_session_state(), AwsState::Active(_)) {
+            self.cloud.profile = aws_session_profile();
+        }
+        self.cloud.status = "Sign-in cancelled.".into();
+        self.note(self.cloud.status.clone());
     }
     fn confirm_window(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.confirm.take() else {
@@ -1825,19 +1848,19 @@ fn diff_lines(ui: &mut egui::Ui, text: &str) {
 
 // Native viewports let dialogs move and grow beyond the workspace window.
 // Keep an embedded fallback for headless tests and backends without multi-window support.
-/// The MFA code a role asks for, typed before the sign-in starts.
+/// The active role request, shown only after its source credentials are ready.
 pub(crate) struct MfaPrompt {
     profile: String,
-    serial: String,
+    request: crate::credentials::MfaRequest,
     code: zeroize::Zeroizing<String>,
     /// Frames the window has been asked to come forward.
     focused: u8,
 }
 impl MfaPrompt {
-    pub(crate) fn new(profile: &str, serial: &str) -> Self {
+    fn new(profile: &str, request: crate::credentials::MfaRequest) -> Self {
         Self {
             profile: profile.to_owned(),
-            serial: serial.to_owned(),
+            request,
             code: Default::default(),
             focused: 0,
         }
@@ -2171,6 +2194,38 @@ mod tests {
         app.open_aws_console("not-from-aws".into());
         assert!(app.browser_prompt.is_none());
     }
+    #[test]
+    fn cancelling_mfa_keeps_only_the_original_unexpired_session() {
+        let _guard = crate::backend::tests::AWS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = App::default();
+        app.settings
+            .aws_profiles
+            .insert("target".into(), "next".into());
+        set_aws_session(
+            "AWS_ACCESS_KEY_ID=test\nAWS_SECRET_ACCESS_KEY=test\n",
+            "old",
+        )
+        .unwrap();
+        let generation = aws_session_generation();
+        app.begin_aws_sign_in("next", true);
+        assert!(app
+            .aws_env("kubectl", &["--context".into(), "target".into()])
+            .is_empty());
+        app.cancel_mfa();
+        assert_eq!(app.cloud.profile, "old");
+        assert_eq!(aws_session_profile(), "old");
+        assert_eq!(aws_session_generation(), generation);
+        assert!(!aws_session_env().is_empty());
+
+        app.begin_aws_sign_in("next", true);
+        set_aws_expiry(1);
+        app.cancel_mfa();
+        assert!(aws_session_env().is_empty());
+        clear_aws_session();
+    }
+
     #[test]
     fn mfa_codes_are_six_digits() {
         assert_eq!(

@@ -1,16 +1,17 @@
-//! Resource-page and namespace lists over the Kubernetes API instead of `kubectl get`
-//! (issue #3, first slice; see docs/design/native-kube-client.md).
+//! Resource lists, single-object YAML and Overview metrics over the Kubernetes API instead of
+//! `kubectl get`/`kubectl top` (issues #3, #8 and #10; see docs/design/native-kube-client.md).
 //!
 //! [`prepare`] runs on the UI thread and decides whether a [`KubeOp`] can be answered
 //! natively; anything it cannot handle the way kubectl does falls back to kubectl with a
-//! reason. [`Prepared::run`] runs on the job's thread and answers with the same JSON shape
-//! `kubectl get -o json` prints, so the rest of the app cannot tell the paths apart.
+//! reason. [`Prepared::run`] runs on the job's thread and answers with the JSON or YAML
+//! `kubectl get` prints, or typed usage for the Overview charts.
 //!
 //! Credentials: exec plugins (`aws eks get-token`, …) are run by Pesto through
 //! [`backend::run_plugin`], never by kube, so they keep the app's timeout, cancellation and
 //! process-group stop, get the context's in-memory AWS session, and their environment never
 //! reaches an error message. kube only ever sees the resulting token or client certificate.
-use crate::backend::{self, AwsEnv, ALL_NAMESPACES};
+use crate::backend::{self, AwsEnv, ListSelector, ALL_NAMESPACES};
+use crate::jobs::JobOutput;
 use crate::kube_op::KubeOp;
 use base64::Engine as _;
 use kube::config::{ExecConfig, ExecInteractiveMode, KubeConfigOptions, Kubeconfig};
@@ -93,15 +94,22 @@ const RESOURCES: &[(&str, &str, &str, bool)] = &[
     ),
 ];
 
-/// A list the API can answer, with everything read from the kubeconfig.
+mod yaml;
+
+const METRICS: &str = "/apis/metrics.k8s.io/v1beta1";
+
+/// A read the API can answer, with everything read from the kubeconfig.
 pub struct Prepared {
     kubeconfig: Kubeconfig,
     context: String,
     /// Exec plugin of the context's user, run by Pesto before the request.
     exec: Option<ExecConfig>,
-    /// Identifies the plugin and its inputs, for the credential cache.
+    /// Identifies the plugin, its inputs and the cached client’s retry policy.
     cache_key: String,
     path: String,
+    params: ListParams,
+    /// Set for a single object (`get <resource>/<name>`), unset for lists and metrics.
+    name: Option<String>,
     kind: &'static str,
     api_version: &'static str,
     /// [`REQUEST_TIMEOUT`]; shorter in tests.
@@ -110,20 +118,69 @@ pub struct Prepared {
 impl Prepared {
     /// `GET <path>`, for the history tooltip.
     pub fn request_line(&self) -> String {
+        if let Some(name) = &self.name {
+            return format!("GET {}/{name}", self.path);
+        }
+        if self.kind == "NodeMetrics" {
+            return format!("GET {}\nGET /api/v1/nodes", self.path);
+        }
+        if self.params.label_selector.is_some() || self.params.field_selector.is_some() {
+            if let Ok(request) = Request::new(&self.path).list(&self.params) {
+                return format!("GET {}", request.uri());
+            }
+        }
         format!("GET {}", self.path)
     }
 }
 
 /// Whether `op` can be answered through the API, and if not, why kubectl must answer it.
 pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
-    let KubeOp::List { target, resource } = op else {
-        return Err("only lists are read through the API so far".into());
-    };
-    let &(_, prefix, kind, namespaced) =
+    let table = |resource: &str| {
         RESOURCES
             .iter()
-            .find(|(plural, ..)| plural == resource)
-            .ok_or_else(|| format!("{resource} is not in the API table"))?;
+            .find(|(plural, ..)| *plural == resource)
+            .copied()
+            .ok_or_else(|| format!("{resource} is not in the API table"))
+    };
+    let (target, resource, prefix, kind, namespaced, selector, name) = match op {
+        KubeOp::Top {
+            target,
+            nodes: true,
+        } => (target, "nodes", METRICS, "NodeMetrics", false, &None, None),
+        KubeOp::Top {
+            target,
+            nodes: false,
+        } => (target, "pods", METRICS, "PodMetrics", true, &None, None),
+        KubeOp::List {
+            target,
+            resource,
+            selector,
+        } => {
+            let (plural, prefix, kind, namespaced) = table(resource)?;
+            (target, plural, prefix, kind, namespaced, selector, None)
+        }
+        KubeOp::Get {
+            target,
+            resource,
+            name,
+        } => {
+            let (plural, prefix, kind, namespaced) = table(resource)?;
+            (
+                target,
+                plural,
+                prefix,
+                kind,
+                namespaced,
+                &None,
+                Some(name.clone()),
+            )
+        }
+        _ => {
+            return Err(
+                "only lists, single objects and metrics are read through the API so far".into(),
+            )
+        }
+    };
     if std::env::vars().any(|(k, v)| {
         ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].contains(&k.to_uppercase().as_str())
             && !v.is_empty()
@@ -189,16 +246,38 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
     } else {
         return Err(format!("{namespace:?} is not a valid namespace name"));
     };
+    if let Some(name) = &name {
+        if namespaced && namespace == ALL_NAMESPACES {
+            return Err("a single object needs a namespace".into());
+        }
+        // Keep the history path literal. Leave unusual names that need escaping to kubectl.
+        if matches!(name.as_str(), "" | "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        {
+            return Err("unsupported resource name".into());
+        }
+    }
     let api_version = prefix
         .strip_prefix("/apis/")
         .or_else(|| prefix.strip_prefix("/api/"))
         .unwrap_or(prefix);
+    let metrics = prefix == METRICS;
+    let params = ListParams::default();
+    let params = match selector {
+        Some(ListSelector::Labels(s)) => params.labels(s),
+        Some(ListSelector::Fields(s)) => params.fields(s),
+        None => params,
+    };
     Ok(Prepared {
-        cache_key: format!("{}\u{0}{context}\u{0}{exec:?}", target.config),
+        params,
+        cache_key: format!("{}\u{0}{context}\u{0}{exec:?}\u{0}{metrics}", target.config),
         kubeconfig,
         context,
         exec,
         path,
+        name,
         kind,
         api_version,
         timeout: REQUEST_TIMEOUT,
@@ -264,16 +343,17 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 }
 
 impl Prepared {
-    /// Answers the list like `kubectl get <resource> -o json` would, or fails with
+    /// Answers the read like `kubectl get` would (list JSON or object YAML), or with typed
+    /// usage for the Overview charts, or fails with
     /// kubectl's wording. Runs on the job's thread and stops when `cancel` is set.
-    pub fn run(self, cancel: &AtomicBool, aws: &AwsEnv) -> Result<String, String> {
+    pub fn run(self, cancel: &AtomicBool, aws: &AwsEnv) -> Result<JobOutput, String> {
         let (client, cached) = self.client(cancel, aws)?;
-        match self.list(&client, cancel) {
+        match self.read(&client, cancel) {
             // A cached token the server no longer accepts: get a new one, once, like kubectl.
             Err(Failure::Unauthorized(_)) if cached => {
                 lock(credentials()).remove(&self.cache_key);
                 let (client, _) = self.client(cancel, aws)?;
-                self.list(&client, cancel).map_err(Failure::into_message)
+                self.read(&client, cancel).map_err(Failure::into_message)
             }
             other => other.map_err(Failure::into_message),
         }
@@ -323,9 +403,14 @@ impl Prepared {
             ..Default::default()
         };
         let rt = runtime()?;
-        let config = rt
+        let mut config = rt
             .block_on(kube::Config::from_custom_kubeconfig(kubeconfig, &options))
             .map_err(|e| format!("Unable to connect to the server: {e}"))?;
+        // Retrying a missing Metrics Server (503) can exhaust the deadline
+        // and hide the actionable error. Keep normal retries for resource lists.
+        if self.path.starts_with(METRICS) {
+            config.default_retry = false;
+        }
         // Building the client starts its connection pool, which needs the runtime.
         let client = {
             let _inside = rt.enter();
@@ -345,32 +430,37 @@ impl Prepared {
         Ok((client, false))
     }
 
-    /// Every page of the list, as one `kubectl get -o json` document.
-    fn list(&self, client: &kube::Client, cancel: &AtomicBool) -> Result<String, Failure> {
+    /// One object, every page of a list, or both node requests for metrics, under the same
+    /// deadline, cancellation and credential retry.
+    fn read(&self, client: &kube::Client, cancel: &AtomicBool) -> Result<JobOutput, Failure> {
         let rt = runtime().map_err(Failure::Other)?;
         let work = async {
-            let mut items = Vec::new();
-            let mut params = ListParams::default().limit(PAGE_SIZE);
-            loop {
+            if let Some(name) = &self.name {
                 let request = Request::new(&self.path)
-                    .list(&params)
+                    .get(name, &Default::default())
                     .map_err(|e| Failure::Other(e.to_string()))?;
                 let text = client.request_text(request).await.map_err(Failure::from)?;
-                let mut page: Value = serde_json::from_str(&text)
-                    .map_err(|e| Failure::Other(format!("Invalid cluster response: {e}")))?;
-                if let Some(list) = page["items"].as_array_mut() {
-                    items.append(list);
-                }
-                match page.pointer("/metadata/continue").and_then(Value::as_str) {
-                    Some(token) if !token.is_empty() => {
-                        params = params.continue_token(token);
-                    }
-                    _ => break,
-                }
+                return yaml::render(&text)
+                    .map(JobOutput::Text)
+                    .map_err(Failure::Other);
             }
-            Ok(items)
+            let items = pages(client, &self.path, &self.params).await?;
+            match self.kind {
+                "NodeMetrics" => {
+                    let nodes = pages(client, "/api/v1/nodes", &ListParams::default()).await?;
+                    Ok(JobOutput::Nodes(crate::metrics::node_metrics(
+                        &items, &nodes,
+                    )))
+                }
+                "PodMetrics" => Ok(JobOutput::Pods(crate::metrics::pod_metrics(&items))),
+                _ => Ok(JobOutput::Text(as_kubectl_list(
+                    items,
+                    self.kind,
+                    self.api_version,
+                ))),
+            }
         };
-        let items = rt.block_on(async {
+        rt.block_on(async {
             tokio::select! {
                 result = tokio::time::timeout(self.timeout, work) => result.unwrap_or_else(|_| {
                     Err(Failure::Other(format!(
@@ -380,9 +470,42 @@ impl Prepared {
                 }),
                 () = cancelled(cancel) => Err(Failure::Other("cancelled".into())),
             }
-        })?;
-        Ok(as_kubectl_list(items, self.kind, self.api_version))
+        })
     }
+}
+
+async fn pages(
+    client: &kube::Client,
+    path: &str,
+    params: &ListParams,
+) -> Result<Vec<Value>, Failure> {
+    let mut items = Vec::new();
+    let mut params = params.clone().limit(PAGE_SIZE);
+    loop {
+        let request = Request::new(path)
+            .list(&params)
+            .map_err(|e| Failure::Other(e.to_string()))?;
+        let text = client.request_text(request).await.map_err(|e| match e {
+            kube::Error::Api(status)
+                if path.starts_with(METRICS) && matches!(status.code, 404 | 503) =>
+            {
+                Failure::Other("error: Metrics API not available".into())
+            }
+            other => Failure::from(other),
+        })?;
+        let mut page: Value = serde_json::from_str(&text)
+            .map_err(|e| Failure::Other(format!("Invalid cluster response: {e}")))?;
+        if let Some(list) = page["items"].as_array_mut() {
+            items.append(list);
+        }
+        match page.pointer("/metadata/continue").and_then(Value::as_str) {
+            Some(token) if !token.is_empty() => {
+                params = params.continue_token(token);
+            }
+            _ => break,
+        }
+    }
+    Ok(items)
 }
 
 /// `kubectl get -o json` sets `kind` and `apiVersion` on every item; the API leaves them

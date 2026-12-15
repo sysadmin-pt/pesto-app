@@ -683,6 +683,50 @@ pub fn run_plugin(
     }
     run_command(command, program, args, None, cancel, None)
 }
+fn poll_pipe(pipe: &impl std::os::fd::AsRawFd, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events,
+        revents: 0,
+    }
+}
+fn nonblocking(fd: std::os::fd::RawFd) -> Result<(), String> {
+    // SAFETY: the caller owns this open pipe and both commands use integer flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(format!(
+                "Cannot configure command pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+fn retry_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    )
+}
+fn read_pipe(
+    fd: &mut libc::pollfd,
+    pipe: &mut impl Read,
+    bytes: &mut Vec<u8>,
+) -> Result<(), String> {
+    if fd.revents == 0 {
+        return Ok(());
+    }
+    let mut buffer = [0; 16384];
+    match pipe.read(&mut buffer) {
+        Ok(0) => fd.fd = -1, // poll ignores negative descriptors after EOF.
+        Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+        Err(e) if retry_io(&e) => {}
+        Err(e) => return Err(format!("Cannot read command output: {e}")),
+    }
+    Ok(())
+}
+
 fn run_command(
     mut command: Command,
     program: &str,
@@ -692,6 +736,7 @@ fn run_command(
     timeout: Option<u64>,
 ) -> Result<String, String> {
     let timeout = timeout.unwrap_or_else(|| timeout_for(program, args));
+    let start = Instant::now();
     let mut child = command
         .args(args)
         .stdin(Stdio::piped())
@@ -713,41 +758,88 @@ fn run_command(
         })?;
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let out = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-    let err = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Some(s) = input {
-            let _ = stdin.write_all(s.as_bytes());
+    // Own all three pipes here so no detached worker can outlive the deadline.
+    let mut stdin = child.stdin.take();
+    let mut remaining = input.as_deref().unwrap_or_default().as_bytes();
+    let mut fds = [
+        poll_pipe(stdin.as_ref().unwrap(), libc::POLLOUT),
+        poll_pipe(&stdout, libc::POLLIN),
+        poll_pipe(&stderr, libc::POLLIN),
+    ];
+    let mut write_error = None;
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let result = (|| {
+        for fd in &fds {
+            nonblocking(fd.fd)?;
         }
-    }
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if cancel.load(Ordering::Relaxed) => {
-                stop(&mut child);
+        loop {
+            let status = child
+                .try_wait()
+                .map_err(|e| format!("Cannot wait for {program}: {e}"))?;
+            if let Some(status) = status {
+                // Do not feed any more input to a descendant of an exited command.
+                stdin = None;
+                if fds[1].fd < 0 && fds[2].fd < 0 {
+                    return Ok(status);
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
-            Ok(None) if start.elapsed().as_secs() < timeout => {
-                thread::sleep(Duration::from_millis(40))
-            }
-            _ => {
-                stop(&mut child);
+            if start.elapsed().as_secs() >= timeout {
                 return Err(format!("{program} did not finish within {timeout} seconds"));
             }
+
+            // One bounded operation per ready pipe keeps a busy stream from
+            // starving the other pipes or the next cancellation check.
+            if remaining.is_empty() || stdin.is_none() {
+                stdin = None;
+                fds[0].fd = -1;
+            }
+            // SAFETY: fds is writable for exactly the supplied number of entries.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 40) } < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("Cannot poll {program}: {e}"));
+            }
+            read_pipe(&mut fds[1], &mut stdout, &mut output)?;
+            read_pipe(&mut fds[2], &mut stderr, &mut errors)?;
+            if fds[0].revents != 0
+                && !cancel.load(Ordering::Relaxed)
+                && start.elapsed().as_secs() < timeout
+            {
+                let pipe = stdin.as_mut().unwrap();
+                match pipe.write(&remaining[..remaining.len().min(16384)]) {
+                    Ok(0) => stdin = None,
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(e) if retry_io(&e) => {}
+                    Err(e) => {
+                        write_error = Some(e);
+                        stdin = None;
+                    }
+                }
+            }
         }
-    };
-    let output = out.join().unwrap_or_default();
-    let errors = err.join().unwrap_or_default();
+    })();
+    let status = result.inspect_err(|_| {
+        drop(stdin);
+        // Never signal a process group through an already reaped child's PID.
+        if matches!(child.try_wait(), Ok(None)) {
+            stop(&mut child);
+        }
+    })?;
+    let output = String::from_utf8_lossy(&output).into_owned();
+    let errors = String::from_utf8_lossy(&errors).into_owned();
     if status.success() || found_differences(program, args, status.code()) {
+        // Prefer a failing command's own diagnostic over a broken pipe.
+        if !remaining.is_empty() {
+            let reason = write_error
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "command closed its input early".into());
+            return Err(format!("Cannot write to {program} stdin: {reason}"));
+        }
         let mutates = mutates(args);
         Ok(if output.is_empty() {
             errors
@@ -1287,12 +1379,18 @@ pub fn demo(resource: &str) -> Vec<Value> {
         })
         .collect()
 }
+/// The same selector is sent as a kubectl flag or a Kubernetes list parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListSelector {
+    Labels(String),
+    Fields(String),
+}
 /// Which pods belong to a resource: the namespace to list in (empty for every namespace)
-/// and the `get pods` flags that narrow it.
+/// and the selector that narrows it.
 #[derive(Debug, PartialEq)]
 pub struct PodQuery {
     pub namespace: String,
-    pub filter: Vec<String>,
+    pub selector: Option<ListSelector>,
 }
 /// Kinds whose inspector lists the pods that belong to them.
 pub fn has_pods(resource: &str) -> bool {
@@ -1313,25 +1411,28 @@ pub fn has_pods(resource: &str) -> bool {
 pub fn pod_query(resource: &str, v: &Value) -> Result<PodQuery, String> {
     let name = v["metadata"]["name"].as_str().unwrap_or_default();
     let own = v["metadata"]["namespace"].as_str().unwrap_or_default();
-    let query = |namespace: &str, filter: String| PodQuery {
+    let query = |namespace: &str, selector| PodQuery {
         namespace: namespace.to_owned(),
-        filter: vec![filter],
+        selector: Some(selector),
     };
     match resource {
         "namespaces" => Ok(PodQuery {
             namespace: name.to_owned(),
-            filter: vec![],
+            selector: None,
         }),
-        "nodes" => Ok(query("", format!("--field-selector=spec.nodeName={name}"))),
+        "nodes" => Ok(query(
+            "",
+            ListSelector::Fields(format!("spec.nodeName={name}")),
+        )),
         // A service selects with a plain label map; a missing or empty one selects nothing.
         "services" => match label_selector(&v["spec"]["selector"], &Value::Null) {
-            Some(s) => Ok(query(own, format!("--selector={s}"))),
+            Some(s) => Ok(query(own, ListSelector::Labels(s))),
             None => Err("This service has no pod selector, so no pods belong to it.".into()),
         },
         _ if has_pods(resource) => {
             let selector = &v["spec"]["selector"];
             match label_selector(&selector["matchLabels"], &selector["matchExpressions"]) {
-                Some(s) => Ok(query(own, format!("--selector={s}"))),
+                Some(s) => Ok(query(own, ListSelector::Labels(s))),
                 None => Err("This resource has no pod selector.".into()),
             }
         }
@@ -1376,7 +1477,7 @@ pub(crate) mod tests {
             pod_query("namespaces", &ns).unwrap(),
             PodQuery {
                 namespace: "web".into(),
-                filter: vec![]
+                selector: None
             }
         );
         let node = json!({"metadata":{"name":"worker-01"}});
@@ -1384,7 +1485,7 @@ pub(crate) mod tests {
             pod_query("nodes", &node).unwrap(),
             PodQuery {
                 namespace: String::new(),
-                filter: vec!["--field-selector=spec.nodeName=worker-01".into()]
+                selector: Some(ListSelector::Fields("spec.nodeName=worker-01".into()))
             }
         );
         let deploy = json!({"metadata":{"name":"api","namespace":"web"},"spec":{"selector":{
@@ -1397,14 +1498,14 @@ pub(crate) mod tests {
             pod_query("deployments", &deploy).unwrap(),
             PodQuery {
                 namespace: "web".into(),
-                filter: vec!["--selector=app=api,tier in (a,b),!canary".into()]
+                selector: Some(ListSelector::Labels("app=api,tier in (a,b),!canary".into()))
             }
         );
         let svc =
             json!({"metadata":{"name":"api","namespace":"web"},"spec":{"selector":{"app":"api"}}});
         assert_eq!(
-            pod_query("services", &svc).unwrap().filter,
-            ["--selector=app=api"]
+            pod_query("services", &svc).unwrap().selector,
+            Some(ListSelector::Labels("app=api".into()))
         );
     }
     #[test]
@@ -1936,6 +2037,84 @@ pub(crate) mod tests {
         assert!(mutates(&["upgrade".into(), "r".into(), "chart".into()]));
         assert!(!mutates(&["list".into()]));
     }
+    // More than a pipe can buffer, so a child that ignores stdin blocks write_all.
+    fn command_stdin(script: &str, cancel: &AtomicBool, timeout: u64) -> Result<String, String> {
+        run_command(
+            Command::new("/bin/sh"),
+            "sh",
+            &["-c".into(), script.into()],
+            Some("x".repeat(1024 * 1024)),
+            cancel,
+            Some(timeout),
+        )
+    }
+
+    #[test]
+    fn command_stdin_timeout_includes_blocked_writes() {
+        let start = Instant::now();
+        let error = command_stdin("exec sleep 4", &AtomicBool::new(false), 1).unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_stdin_stops_feeding_an_inherited_pipe_after_child_exit() {
+        // Preserve the read end across the shell's background stdin redirection.
+        let error = command_stdin(
+            "exec 3<&0; (sleep 1; cat <&3 >/dev/null) & exit 0",
+            &AtomicBool::new(false),
+            4,
+        )
+        .unwrap_err();
+        assert!(error.contains("stdin"), "{error}");
+    }
+
+    #[test]
+    fn command_stdin_deadline_also_bounds_inherited_output_pipes() {
+        let start = Instant::now();
+        let error = command_stdin(
+            "cat >/dev/null; sleep 4 & exit 0",
+            &AtomicBool::new(false),
+            1,
+        )
+        .unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_stdin_cancellation_interrupts_blocked_writes() {
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(150));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(
+                command_stdin("exec sleep 4", &cancel, 10).unwrap_err(),
+                "cancelled"
+            );
+        });
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_stdin_rejects_partial_input_and_preserves_child_errors() {
+        let cancel = AtomicBool::new(false);
+        let error = command_stdin("exit 0", &cancel, 5).unwrap_err();
+        assert!(error.contains("stdin"), "{error}");
+        let error = command_stdin("echo 'invalid manifest' >&2; exit 2", &cancel, 5).unwrap_err();
+        assert!(error.contains("invalid manifest"), "{error}");
+    }
+
+    #[test]
+    fn command_stdin_delivers_large_input_and_eof() {
+        let output = command_stdin("exec cat", &AtomicBool::new(false), 5).unwrap();
+        assert_eq!(output.len(), 1024 * 1024);
+        assert!(output.bytes().all(|b| b == b'x'));
+    }
+
     #[test]
     fn stop_terminates_a_child_promptly() {
         use std::os::unix::process::ExitStatusExt;

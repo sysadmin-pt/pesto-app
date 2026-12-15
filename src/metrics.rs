@@ -1,4 +1,4 @@
-//! Cluster resource usage: parsing of `kubectl top` output and the Overview charts.
+//! Cluster resource usage: native metrics, `kubectl top` output and the Overview charts.
 use super::*;
 use eframe::egui::{Align2, FontId, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke};
 
@@ -47,10 +47,13 @@ impl Usage {
         }
     }
     pub fn nodes_answered(&mut self, answer: Result<&str, String>) {
+        self.set_nodes(answer.map(parse_nodes));
+    }
+    pub fn set_nodes(&mut self, answer: Result<Vec<NodeUsage>, String>) {
         self.loaded = true;
         match answer {
-            Ok(text) => {
-                self.nodes = parse_nodes(text);
+            Ok(nodes) => {
+                self.nodes = nodes;
                 self.error = None;
             }
             Err(error) => {
@@ -60,9 +63,12 @@ impl Usage {
         }
     }
     pub fn pods_answered(&mut self, answer: Result<&str, String>) {
+        self.set_pods(answer.map(|text| parse_pods(text, &self.pods_namespace)));
+    }
+    pub fn set_pods(&mut self, answer: Result<Vec<PodUsage>, String>) {
         match answer {
-            Ok(text) => {
-                self.pods = parse_pods(text, &self.pods_namespace);
+            Ok(pods) => {
+                self.pods = pods;
                 self.pods_error = None;
             }
             Err(error) => {
@@ -73,11 +79,64 @@ impl Usage {
     }
 }
 
+/// Join by name, never by list position. Keep nodes that have no sample yet.
+pub fn node_metrics(samples: &[Value], nodes: &[Value]) -> Vec<NodeUsage> {
+    let by_name: std::collections::HashMap<_, _> = samples
+        .iter()
+        .filter_map(|m| Some((m["metadata"]["name"].as_str()?, &m["usage"])))
+        .collect();
+    let percent = |used: Option<f32>, allocatable: Option<f32>| {
+        Some((100. * used? / allocatable.filter(|v| *v > 0.)?).floor())
+    };
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let name = node["metadata"]["name"].as_str()?;
+            let usage = by_name.get(name).copied().unwrap_or(&Value::Null);
+            let alloc = &node["status"]["allocatable"];
+            let cpu_millis = usage["cpu"].as_str().and_then(parse_cpu).map(f32::ceil);
+            let mem_mib = usage["memory"].as_str().and_then(parse_mem);
+            Some(NodeUsage {
+                name: name.into(),
+                cpu_millis,
+                cpu_pct: percent(cpu_millis, alloc["cpu"].as_str().and_then(parse_cpu)),
+                mem_mib: mem_mib.map(f32::floor),
+                mem_pct: percent(mem_mib, alloc["memory"].as_str().and_then(parse_mem)),
+            })
+        })
+        .collect()
+}
+
+/// A PodMetrics item reports one sample per container. Reject incomplete
+/// samples rather than charting a partial total as the whole pod's usage.
+pub fn pod_metrics(samples: &[Value]) -> Vec<PodUsage> {
+    samples
+        .iter()
+        .filter_map(|pod| {
+            let containers = pod["containers"].as_array().filter(|v| !v.is_empty())?;
+            let mut cpu_millis = 0.;
+            let mut mem_mib = 0.;
+            for c in containers {
+                cpu_millis += parse_cpu(c["usage"]["cpu"].as_str()?)?;
+                mem_mib += parse_mem(c["usage"]["memory"].as_str()?)?;
+            }
+            Some(PodUsage {
+                namespace: pod["metadata"]["namespace"].as_str()?.into(),
+                name: pod["metadata"]["name"].as_str()?.into(),
+                cpu_millis: cpu_millis.ceil(),
+                mem_mib: mem_mib.floor(),
+            })
+        })
+        .collect()
+}
+
 /// `250m`, `2` (cores) or `1500000n` as millicores.
 fn parse_cpu(text: &str) -> Option<f32> {
     let t = text.trim();
     if let Some(n) = t.strip_suffix('m') {
         n.parse().ok()
+    } else if let Some(n) = t.strip_suffix('u') {
+        n.parse::<f32>().ok().map(|v| v / 1e3)
     } else if let Some(n) = t.strip_suffix('n') {
         n.parse::<f32>().ok().map(|v| v / 1e6)
     } else {
@@ -664,6 +723,23 @@ mod tests {
         assert_eq!(parse_mem("<unknown>"), None);
         assert_eq!(parse_pct("42%"), Some(42.));
         assert_eq!(parse_pct("<unknown>"), None);
+    }
+    #[test]
+    fn native_metrics_handle_zero_allocatable_and_incomplete_samples() {
+        let nodes = node_metrics(
+            &[
+                serde_json::json!({"metadata":{"name":"worker"},"usage":{"cpu":"1n","memory":"1536Ki"}}),
+            ],
+            &[
+                serde_json::json!({"metadata":{"name":"worker"},"status":{"allocatable":{"cpu":"0"}}}),
+            ],
+        );
+        assert_eq!(nodes[0].cpu_millis, Some(1.));
+        assert_eq!(nodes[0].mem_mib, Some(1.));
+        assert_eq!((nodes[0].cpu_pct, nodes[0].mem_pct), (None, None));
+        let incomplete = serde_json::json!({"metadata":{"namespace":"dev","name":"api"},
+            "containers":[{"usage":{"cpu":"10m","memory":"1Mi"}},{"usage":{"cpu":"1m"}}]});
+        assert!(pod_metrics(&[incomplete]).is_empty());
     }
     #[test]
     fn node_output_is_parsed_with_or_without_header_and_tolerates_unknowns() {
