@@ -78,7 +78,7 @@ jobs:
           all="$MACOS_CERT_P12$MACOS_CERT_PASSWORD$APPLE_TEAM_ID$ASC_KEY_ID$ASC_ISSUER_ID$ASC_KEY_P8"
           if [ -z "$all" ]; then
             echo "No Apple signing secrets: the DMG will be ad-hoc signed and not notarized."
-            echo "NOTARIZED=false" >> "$GITHUB_ENV"
+            echo "SIGNING=false" >> "$GITHUB_ENV"
             exit 0
           fi
           for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
@@ -114,11 +114,48 @@ jobs:
             echo "NOTARY_KEY=$key"
             echo "NOTARY_KEY_ID=$ASC_KEY_ID"
             echo "NOTARY_ISSUER=$ASC_ISSUER_ID"
-            echo "NOTARIZED=true"
+            echo "SIGNING=true"
           } >> "$GITHUB_ENV"
 
       - name: Package DMG
         run: scripts/package-dmg.sh "$VERSION" "$PWD/dist"
+
+      # The release is only called notarized when the finished DMG proves it. Manual runs build
+      # an older tag's packaging script, which may sign ad hoc even when the secrets are set,
+      # so this check lives here, in the workflow, not in the script it is checking.
+      - name: Verify signature and notarization
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DMG="dist/Pesto-$VERSION-arm64.dmg"
+          if [ "$SIGNING" != "true" ]; then
+            echo "Signing not configured: publishing as ad-hoc signed, not notarized."
+            echo "NOTARIZED=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          fail() { echo "::error::$*"; exit 1; }
+          team_of() { codesign -dv --verbose=2 "$1" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}'; }
+
+          codesign --verify --strict "$DMG" || fail "The DMG signature does not verify."
+          [ "$(team_of "$DMG")" = "$APPLE_TEAM_ID" ] || fail "The DMG is not signed by team $APPLE_TEAM_ID."
+          xcrun stapler validate "$DMG" || fail "The DMG has no valid stapled notarization ticket."
+
+          mount=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$DMG" >/dev/null
+          trap 'hdiutil detach -quiet "$mount" || true' EXIT
+          app="$mount/Pesto.app"
+          codesign --verify --strict --deep "$app" || fail "Pesto.app's signature does not verify."
+          [ "$(team_of "$app")" = "$APPLE_TEAM_ID" ] || fail "Pesto.app is not signed by team $APPLE_TEAM_ID."
+          codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime' || fail "Pesto.app lacks the hardened runtime."
+
+          # Runners may have Gatekeeper assessments turned off; only rely on spctl when they are on.
+          if spctl --status 2>/dev/null | grep -q 'enabled'; then
+            spctl -a -t open --context context:primary-signature -vv "$DMG" 2>&1 | tee /dev/stderr \
+              | grep -q 'source=Notarized Developer ID' || fail "Gatekeeper does not accept the DMG as notarized."
+          fi
+          echo "Verified: Developer ID signature from $APPLE_TEAM_ID, hardened runtime, stapled notarization."
+          echo "NOTARIZED=true" >> "$GITHUB_ENV"
 
       - name: Remove signing keychain and key
         if: always()
