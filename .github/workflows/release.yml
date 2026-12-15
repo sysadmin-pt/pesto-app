@@ -244,3 +244,48 @@ jobs:
           else
             gh release create "${RELEASE_ARGS[@]}"
           fi
+
+      # The tap's cask follows the latest release. Only a notarized build that is now the
+      # repository's latest release moves it, so drafts, prereleases, ad-hoc builds and manual
+      # rebuilds of older tags never do. The deploy key can write to the tap repository only.
+      - name: Update the Homebrew cask
+        if: env.NOTARIZED == 'true' && env.DRAFT == 'false' && env.PRERELEASE == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          LATEST=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          if [ "$LATEST" != "$TAG" ]; then
+            echo "$TAG is not the latest release ($LATEST): the cask stays as it is."
+            exit 0
+          fi
+          if [ -z "$TAP_DEPLOY_KEY" ]; then
+            echo "::error::HOMEBREW_TAP_DEPLOY_KEY is not set: the Homebrew cask was not updated."
+            exit 1
+          fi
+          CHECKSUM=$(awk '{print $1}' "dist/Pesto-$VERSION-arm64.dmg.sha256")
+
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/tap-ssh.XXXXXX")
+          trap 'rm -rf "$ssh_dir"' EXIT
+          ( umask 077; printf '%s\n' "$TAP_DEPLOY_KEY" > "$ssh_dir/key" )
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+
+          tap="$ssh_dir/tap"
+          git clone --depth 1 git@github.com:sysadmin-pt/homebrew-tap.git "$tap"
+          cask="$tap/Casks/pesto.rb"
+          sed -i '' -E \
+            -e "s/^  version \"[^\"]*\"$/  version \"$VERSION\"/" \
+            -e "s/^  sha256 \"[^\"]*\"$/  sha256 \"$CHECKSUM\"/" \
+            "$cask"
+          grep -qx "  version \"$VERSION\"" "$cask" && grep -qx "  sha256 \"$CHECKSUM\"" "$cask" \
+            || { echo "::error::Could not set version and sha256 in Casks/pesto.rb."; exit 1; }
+          if git -C "$tap" diff --quiet; then
+            echo "The cask is already at $VERSION."
+            exit 0
+          fi
+          git -C "$tap" -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qam "pesto $VERSION"
+          git -C "$tap" push origin HEAD:main
+          echo "Homebrew cask updated to $VERSION."
