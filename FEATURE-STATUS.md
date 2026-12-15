@@ -48,7 +48,7 @@ opens it in the browser chosen in Settings, optionally in a Firefox container na
 profile (through a container add-on you install separately).
 
 ## Known limits
-- macOS on Apple Silicon only. The DMG is signed locally, not notarized.
+- macOS on Apple Silicon only.
 - Instances of custom resources cannot be browsed yet; CRD definitions can.
 - Metrics show the current moment only, with no history.
 - AWS profiles that use `credential_source` or `web_identity_token_file` are not supported and say so.

@@ -31,11 +31,12 @@ reporting.
 - Problems in the AWS sign-in flows (SSO with PKCE or device code, AssumeRole, `credential_process`)
   and in the EKS token Pesto writes for kubectl.
 - Tampering with the `kubectl` and `helm` downloads Pesto verifies.
+- A release whose signature does not check out. Release DMGs are signed with a Developer ID and
+  notarized by Apple; `spctl -a -vv /Applications/Pesto.app` should report
+  `source=Notarized Developer ID`. Each release also publishes its SHA-256.
 
 ## Out of scope
 
 - What your own kubeconfig, RBAC or AWS permissions already allow. Pesto can only do what your
   credentials can do.
-- The macOS Gatekeeper warning: release DMGs are signed locally, not notarized by Apple. Check the
-  SHA-256 published with each release.
 - Vulnerabilities in kubectl, Helm, Kubernetes or AWS themselves; please report those upstream.
