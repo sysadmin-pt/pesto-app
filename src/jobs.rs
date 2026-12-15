@@ -177,6 +177,14 @@ impl Drop for LiveRecord {
             .get_or_insert((CommandStatus::Cancelled, Instant::now()));
     }
 }
+/// Keep native metrics typed instead of formatting and reparsing kubectl columns.
+#[derive(Debug)]
+pub enum JobOutput {
+    Text(String),
+    Nodes(Vec<crate::metrics::NodeUsage>),
+    Pods(Vec<crate::metrics::PodUsage>),
+}
+
 struct Job {
     id: u64,
     kind: JobKind,
@@ -184,7 +192,7 @@ struct Job {
     args: Vec<String>,
     has_input: bool,
     started: Instant,
-    rx: Receiver<Result<String, String>>,
+    rx: Receiver<Result<JobOutput, String>>,
     cancel: Arc<AtomicBool>,
 }
 impl Drop for Job {
@@ -303,6 +311,19 @@ impl Jobs {
         has_input: bool,
         task: impl FnOnce(&AtomicBool) -> Result<String, String> + Send + 'static,
     ) {
+        self.spawn_task(ctx, kind, program, args, has_input, move |flag| {
+            task(flag).map(JobOutput::Text)
+        });
+    }
+    fn spawn_task(
+        &mut self,
+        ctx: &egui::Context,
+        kind: JobKind,
+        program: &str,
+        args: Vec<String>,
+        has_input: bool,
+        task: impl FnOnce(&AtomicBool) -> Result<JobOutput, String> + Send + 'static,
+    ) {
         self.cancel(|k| k == kind);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -335,9 +356,9 @@ impl Jobs {
         kind: JobKind,
         (program, args): (&str, Vec<String>),
         request: String,
-        task: impl FnOnce(&AtomicBool) -> Result<String, String> + Send + 'static,
+        task: impl FnOnce(&AtomicBool) -> Result<JobOutput, String> + Send + 'static,
     ) {
-        self.start_task(ctx, kind, program, args, false, task);
+        self.spawn_task(ctx, kind, program, args, false, task);
         if let Some(record) = self.records.last_mut() {
             record.api = Some(request);
         }
@@ -376,7 +397,7 @@ impl Jobs {
         self.cancel(JobKind::is_view);
     }
     /// Removes and returns every job that has completed.
-    pub fn finished(&mut self) -> Vec<(JobKind, Result<String, String>)> {
+    pub fn finished(&mut self) -> Vec<(JobKind, Result<JobOutput, String>)> {
         self.sync_live();
         let mut done = Vec::new();
         let mut updates = Vec::new();
@@ -410,7 +431,7 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn wait(jobs: &mut Jobs) -> Vec<(JobKind, Result<String, String>)> {
+    fn wait(jobs: &mut Jobs) -> Vec<(JobKind, Result<JobOutput, String>)> {
         for _ in 0..200 {
             let done = jobs.finished();
             if !done.is_empty() {
@@ -462,7 +483,7 @@ mod tests {
         );
         let done = wait(&mut jobs);
         assert_eq!(done.len(), 1);
-        assert_eq!(done[0].1.as_deref(), Ok("new\n"));
+        assert!(matches!(&done[0].1, Ok(JobOutput::Text(text)) if text == "new\n"));
         assert!(!jobs.busy());
     }
     #[test]

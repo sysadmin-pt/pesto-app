@@ -8,7 +8,11 @@ use crate::backend::{now_secs, parse_utc, run_config_with_timeout, AwsEnv};
 use crate::cloud::{aws_credentials_value, aws_profile_value};
 use crate::sso::{self, SsoProfile};
 use serde_json::Value;
-use std::sync::atomic::AtomicBool;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Profiles a chain may pass through before it is taken for a loop.
@@ -168,12 +172,53 @@ impl Source {
     }
 }
 
+/// A one-use reply channel ties the code to the job that resolved the source credentials.
+pub struct MfaRequest {
+    pub serial: String,
+    pub reply: mpsc::Sender<Zeroizing<String>>,
+}
+
 /// What a sign-in needs from the user besides the profile.
 pub struct Approval {
     pub flow: sso::Flow,
     /// Bundle id of the SSO browser; needed only when the chain starts with SSO.
     pub browser: String,
-    pub mfa_code: Option<Zeroizing<String>>,
+    pub mfa: Option<mpsc::Sender<MfaRequest>>,
+}
+
+impl Approval {
+    fn request_code(
+        &self,
+        role: &Role,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let Some(serial) = &role.mfa_serial else {
+            return Ok(None);
+        };
+        let requests = self
+            .mfa
+            .as_ref()
+            .ok_or_else(|| format!("AWS profile {} needs an MFA code to sign in.", role.profile))?;
+        let (reply, codes) = mpsc::channel();
+        requests
+            .send(MfaRequest {
+                serial: serial.clone(),
+                reply,
+            })
+            .map_err(|_| "cancelled")?;
+        while !cancel.load(Ordering::Relaxed) {
+            match codes.recv_timeout(Duration::from_millis(100)) {
+                Ok(code) if !cancel.load(Ordering::Relaxed) => return Ok(Some(code)),
+                Ok(_) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        Err("cancelled".into())
+    }
 }
 
 /// Signs in to `source` and returns its session as `KEY=value` lines for
@@ -185,11 +230,14 @@ pub fn sign_in(
     approval: &Approval,
     cancel: &AtomicBool,
 ) -> Result<Zeroizing<String>, String> {
+    let login = |sso: &SsoProfile| {
+        sso::sign_in(sso, approval.flow, &approval.browser, cancel).map(Zeroizing::new)
+    };
     if let Source::Sso(sso) = source {
         // Its lines already carry the profile's region.
-        return sso::sign_in(sso, approval.flow, &approval.browser, cancel).map(Zeroizing::new);
+        return login(sso);
     }
-    let (credentials, expires) = resolve(files, source, approval, cancel)?;
+    let (credentials, expires) = resolve(files, source, approval, cancel, login)?;
     Ok(session_lines(&credentials, expires, region))
 }
 /// The credentials of `source` and their expiry when known.
@@ -198,31 +246,24 @@ fn resolve(
     source: &Source,
     approval: &Approval,
     cancel: &AtomicBool,
+    login: impl FnOnce(&SsoProfile) -> Result<Zeroizing<String>, String>,
 ) -> Result<(Credentials, Option<u64>), String> {
     match source {
-        Source::Sso(sso) => {
-            let lines =
-                Zeroizing::new(sso::sign_in(sso, approval.flow, &approval.browser, cancel)?);
-            from_lines(&lines)
-        }
+        Source::Sso(sso) => from_lines(&login(sso)?),
         Source::Keys { profile } => keys(files, profile),
         Source::Process(command) => process(command, cancel),
         Source::Role { role, source } => {
-            let (credentials, _) = resolve(files, source, approval, cancel)?;
+            let (credentials, _) = resolve(files, source, approval, cancel, login)?;
             let name = role
                 .session_name
                 .clone()
                 .unwrap_or_else(|| format!("pesto-{}", now_secs()));
-            let mfa = match (&role.mfa_serial, &approval.mfa_code) {
-                (Some(serial), Some(code)) => Some((serial.as_str(), code.as_str())),
-                (Some(_), None) => {
-                    return Err(format!(
-                        "AWS profile {} needs an MFA code to sign in.",
-                        role.profile
-                    ))
-                }
-                (None, _) => None,
-            };
+            // Browser approval and earlier roles must finish before the code starts ageing.
+            let code = approval.request_code(role, cancel)?;
+            let mfa = role
+                .mfa_serial
+                .as_deref()
+                .zip(code.as_ref().map(|c| c.as_str()));
             let request = AssumeRole {
                 arn: &role.arn,
                 session_name: &name,
@@ -526,11 +567,77 @@ region = eu-west-1
         assert!(serial("twice").unwrap_err().contains("two roles"));
     }
     #[test]
+    fn mfa_waits_for_sso_and_dismissal_stops_before_sts() {
+        let files = files();
+        let mut admin = source(&files, "admin").unwrap();
+        let Source::Role { role, .. } = &mut admin else {
+            panic!()
+        };
+        role.mfa_serial = Some("device".into());
+        let mut approval = Approval {
+            flow: sso::Flow::Browser,
+            browser: String::new(),
+            mfa: None,
+        };
+        let cancel = AtomicBool::new(false);
+        // A missing MFA handler must not mask an earlier SSO failure.
+        let result = resolve(&files, &admin, &approval, &cancel, |_| {
+            Err("SSO declined".into())
+        });
+        assert_eq!(result.err().as_deref(), Some("SSO declined"));
+
+        let (tx, rx) = mpsc::channel();
+        approval.mfa = Some(tx);
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                resolve(&files, &admin, &approval, &cancel, |_| {
+                    Ok(Zeroizing::new(
+                        "AWS_ACCESS_KEY_ID=test\nAWS_SECRET_ACCESS_KEY=test\n".into(),
+                    ))
+                })
+                .err()
+            });
+            let request = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(request.serial, "device");
+            drop(request);
+            assert_eq!(job.join().unwrap().as_deref(), Some("cancelled"));
+        });
+    }
+
+    #[test]
+    fn mfa_replies_are_private_to_the_waiting_job() {
+        let Source::Role { role, .. } = source(&files(), "mfa-keys").unwrap() else {
+            panic!()
+        };
+        let (tx, rx) = mpsc::channel();
+        let approval = Approval {
+            flow: sso::Flow::DeviceCode,
+            browser: String::new(),
+            mfa: Some(tx),
+        };
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| approval.request_code(&role, &cancel));
+            let stale = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(job.join().unwrap().err().as_deref(), Some("cancelled"));
+
+            cancel.store(false, Ordering::Relaxed);
+            let job = scope.spawn(|| approval.request_code(&role, &cancel));
+            let fresh = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(stale.reply.send(Zeroizing::new("111111".into())).is_err());
+            fresh.reply.send(Zeroizing::new("222222".into())).unwrap();
+            let code = job.join().unwrap().unwrap().unwrap();
+            assert_eq!(code.as_str(), "222222");
+        });
+    }
+
+    #[test]
     fn static_keys_become_a_session_without_expiry() {
         let approval = Approval {
             flow: sso::Flow::Browser,
             browser: String::new(),
-            mfa_code: None,
+            mfa: None,
         };
         let files = files();
         let keys = source(&files, "keys").unwrap();
