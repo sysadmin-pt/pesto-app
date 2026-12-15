@@ -284,6 +284,11 @@ impl Jobs {
         let has_input = input.is_some();
         let (run, shown) = (program.to_owned(), args.clone());
         self.start_task(ctx, kind, program, args, has_input, move |flag| {
+            // Exercise the real queue and history without deleting pods in tests.
+            #[cfg(test)]
+            if kind == JobKind::Cleanup {
+                return Ok("deleted".into());
+            }
             run_config(&run, &shown, input, flag, &aws)
         });
     }

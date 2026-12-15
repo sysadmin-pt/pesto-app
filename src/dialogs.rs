@@ -62,7 +62,7 @@ impl App {
     fn preview_manifest(&mut self, extra: &[&str]) {
         let mut a = self.selected_base();
         a.extend(extra.iter().map(|s| s.to_string()));
-        self.diff.clear();
+        self.invalidate_preview();
         self.launch(JobKind::Diff, "kubectl", a, Some(self.detail.clone()));
     }
     /// Switches the inspector tab, loading what the tab shows the first time it is needed.
@@ -573,13 +573,16 @@ impl App {
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - spare).max(80.))
                 .show(ui, |ui| {
-                    ui.add(
+                    let editor = ui.add(
                         egui::TextEdit::multiline(&mut self.detail)
                             .font(egui::TextStyle::Monospace)
                             .frame(false)
                             .desired_width(f32::INFINITY)
                             .desired_rows(20),
                     );
+                    if editor.changed() {
+                        self.invalidate_preview();
+                    }
                 });
         });
         ui.add_space(4.);
@@ -2075,6 +2078,78 @@ pub(crate) fn desktop_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_yaml_invalidates_completed_and_pending_yaml_previews() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = App::default();
+        app.detail = "kind: Pod".into();
+        let frame = |app: &mut App, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.yaml_tab(ui));
+                },
+            );
+        };
+        // Focus the editor without changing its contents.
+        app.job_done(JobKind::Diff, String::new());
+        frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(app.diff, "No differences.");
+        frame(&mut app, vec![egui::Event::Text("x".into())]);
+        assert_ne!(app.detail, "kind: Pod");
+        assert!(app.diff.is_empty());
+
+        for result in [Ok("stale output".into()), Err("stale error".into())] {
+            app.jobs
+                .start_task(&ctx, JobKind::Diff, "fake", vec![], true, move |_| result);
+            frame(&mut app, vec![egui::Event::Text("y".into())]);
+            assert!(!app.jobs.running(JobKind::Diff));
+            app.poll();
+            assert!(app.diff.is_empty());
+            assert!(!app.message_is_error);
+        }
+    }
+
+    #[test]
+    fn yaml_preview_errors_expire_without_removing_other_messages() {
+        let mut app = App::default();
+        app.fail("unrelated");
+        app.job_failed(JobKind::Diff, "invalid manifest".into());
+        app.job_done(JobKind::Detail, "kind: Service".into());
+        assert!(app.message.is_empty() && !app.message_is_error);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].text, "unrelated");
+
+        app.job_failed(JobKind::Diff, "old error".into());
+        app.fail("new error");
+        app.invalidate_preview();
+        assert_eq!(app.message, "new error");
+        assert!(app.message_is_error);
+        assert_eq!(app.toasts.len(), 2);
+    }
+
+    #[test]
+    fn replacing_yaml_clears_the_yaml_preview() {
+        let mut app = App::default();
+        app.job_done(JobKind::Diff, "previous output".into());
+        app.job_done(JobKind::Detail, "kind: Service".into());
+        assert!(app.diff.is_empty());
+    }
+
     #[test]
     fn the_console_opens_for_the_clicked_cluster_not_the_open_one() {
         let mut app = crate::App::default();
