@@ -168,7 +168,7 @@ struct Settings {
     /// once the context's ARN-named entries are renamed.
     #[serde(default)]
     aws_accounts: std::collections::BTreeMap<String, String>,
-    /// Read resource lists through the Kubernetes API instead of kubectl (issue #3). The
+    /// Read resource lists and YAML through the Kubernetes API instead of kubectl (issue #3). The
     /// history still shows the kubectl command for each read.
     #[serde(default)]
     api_reads: bool,
@@ -786,10 +786,12 @@ impl App {
                     return;
                 }
                 Err(reason) => {
-                    if matches!(op, KubeOp::List { .. } | KubeOp::Top { .. })
-                        && self
-                            .api_fallback_noted
-                            .insert(self.settings.context.clone())
+                    if matches!(
+                        op,
+                        KubeOp::List { .. } | KubeOp::Get { .. } | KubeOp::Top { .. }
+                    ) && self
+                        .api_fallback_noted
+                        .insert(self.settings.context.clone())
                     {
                         self.say(format!(
                             "Reading this cluster with kubectl instead of the API: {reason}."

@@ -16,14 +16,14 @@ a live-cluster certification or a promise of future features.
   busiest pods, when metrics-server is installed.
 - **Port forwarding**, scale, restart and delete, each confirmed before it runs.
 - **Tools**: if `kubectl` or `helm` are missing, Pesto can download them with verified checksums.
-- **Native API reads** (experimental, off by default): with **Read resource lists through the
-  Kubernetes API** on in Connection settings, resource pages, the namespace list and the Pods tab
-  are read from the API server instead of `kubectl get`. Command history still shows the equivalent kubectl
-  command, marked API. Exec credential plugins (such as `aws eks get-token`) are run by Pesto with
-  its usual timeout and cancel. Contexts that use an auth-provider, impersonation, a proxy or an
-  interactive plugin keep using kubectl. Overview charts read node and pod usage from
-  `metrics.k8s.io` and calculate percentages from node allocatable resources. YAML, logs, shells
-  and changes still run through kubectl.
+- **Native API reads** (experimental, off by default): with **Read resource lists and YAML through the
+  Kubernetes API** on in Connection settings, resource pages, object YAML, the namespace list and the
+  Pods tab are read from the API server instead of `kubectl get`. Command history still shows the
+  equivalent kubectl command, marked API. Exec credential plugins (such as `aws eks get-token`) are
+  run by Pesto with its usual timeout and cancel. Contexts that use an auth-provider, impersonation,
+  a proxy or an interactive plugin keep using kubectl. Overview charts read node and pod usage from
+  `metrics.k8s.io` and calculate percentages from node allocatable resources. Logs, shells and
+  changes still run through kubectl.
 
 ## Amazon EKS
 Pesto discovers EKS clusters in every region of an AWS account with its own signed AWS requests

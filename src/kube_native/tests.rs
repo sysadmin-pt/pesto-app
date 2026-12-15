@@ -576,16 +576,6 @@ fn unsupported_setups_fall_back_to_kubectl() {
     let always = "    exec:\n      command: x\n      interactiveMode: Always";
     assert!(reason(always).contains("terminal"));
     let config = kubeconfig(&dir, "http://127.0.0.1:9", "    token: t");
-    let get = KubeOp::Get {
-        target: Target {
-            config: config.clone(),
-            context: "dev".into(),
-            namespace: "web".into(),
-        },
-        resource: "pods",
-        name: "a".into(),
-    };
-    assert!(prepare(&get).is_err());
     assert!(prepare(&list("/a:/b", "web", "pods")).is_err());
     assert!(prepare(&list(
         &dir.0.join("missing").to_string_lossy(),
@@ -687,6 +677,97 @@ fn pesto_eks_tokens_are_accepted() {
     assert_eq!(issued.expires, Some(1_795_512_673 + 14 * 60));
 }
 
+fn get(config: &str, namespace: &str, resource: &'static str, name: &str) -> KubeOp {
+    KubeOp::Get {
+        target: Target {
+            config: config.into(),
+            context: "dev".into(),
+            namespace: namespace.into(),
+        },
+        resource,
+        name: name.into(),
+    }
+}
+
+#[test]
+fn yaml_tab_uses_selected_namespace_and_kubectl_order() {
+    let dir = Dir::new("yaml");
+    let (url, seen) = serve(|_, _| {
+        let body = r#"{
+            "kind":"ConfigMap",
+            "metadata":{"name":"demo","namespace":"web","managedFields":[{"manager":"test"}],
+                        "creationTimestamp":"2026-01-01T00:00:00Z"},
+            "apiVersion":"v1",
+            "data":{"key10":"ok","key2":"yes","date":"2026-01-01",
+                    "lines":"one\ntwo\n","number":"010","on":"false"}
+        }"#;
+        Some((200, body.into()))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = app_on(&config);
+    app.namespace = ALL_NAMESPACES.into();
+    app.page = crate::Page::Resource("configmaps");
+    app.selected = Some(json!({"metadata":{"name":"demo","namespace":"web"}}));
+    app.fetch_yaml();
+    let start = Instant::now();
+    while app.detail_loading && start.elapsed() < Duration::from_secs(5) {
+        app.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.detail_error.is_empty(), "{}", app.detail_error);
+    // kubectl get configmaps/demo -o yaml against the same fixture.
+    assert_eq!(
+        app.detail,
+        r#"apiVersion: v1
+data:
+  date: "2026-01-01"
+  key2: "yes"
+  key10: ok
+  lines: |
+    one
+    two
+  number: "010"
+  "on": "false"
+kind: ConfigMap
+metadata:
+  creationTimestamp: "2026-01-01T00:00:00Z"
+  name: demo
+  namespace: web
+"#
+    );
+    let record = app.jobs.history()[0].clone();
+    assert!(record
+        .display()
+        .contains("-n web get configmaps/demo -o yaml"));
+    let path = "GET /api/v1/namespaces/web/configmaps/demo";
+    assert_eq!(record.api.as_deref(), Some(path));
+    let calls = lock(&seen);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.starts_with(path));
+    assert_eq!(calls[0].1, "Bearer t");
+}
+
+#[test]
+fn object_yaml_round_trips_in_the_editor() {
+    let object = json!({
+        "apiVersion":"v1", "kind":"Pod", "metadata":{"name":"demo"},
+        "spec":{
+            "containers":[{
+                "name":"web",
+                "args":["0b11","off","a: b","*alias","", "true","a\n\n","  indented\n","é",
+                        "one\ntwo","a\nb\n","x\r\ny","x\u{2028}z"],
+                "env":[], "resources":{}
+            }],
+            "enabled":false, "count":3, "empty":null, "metadata":{"managedFields":"keep"}
+        }
+    });
+    let yaml = yaml::render(&object.to_string()).unwrap();
+    assert_eq!(crate::manifest::parse(&yaml).unwrap(), object, "{yaml}");
+    for bad in ["not-json", r#"{"data":{"secret":"private"}}"#] {
+        assert!(!yaml::render(bad).unwrap_err().contains("private"));
+    }
+}
+
 #[test]
 fn pods_tab_keeps_scope_and_selectors_on_every_page() {
     let dir = Dir::new("pods-tab");
@@ -767,6 +848,49 @@ fn pods_tab_keeps_scope_and_selectors_on_every_page() {
             assert_eq!(line.contains("Selector="), !selector.is_empty());
         }
     }
+}
+
+#[test]
+fn single_object_paths_and_setup_fallback() {
+    let dir = Dir::new("get");
+    let config = kubeconfig(&dir, "http://127.0.0.1:9", "    token: t");
+    assert_eq!(
+        prepare(&get(&config, "web", "clusterroles", "system:node"))
+            .unwrap()
+            .request_line(),
+        "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/system:node"
+    );
+    for name in ["", ".", "..", "a/b", "a?b", "a#b", "%20"] {
+        assert!(prepare(&get(&config, "web", "pods", name)).is_err());
+    }
+    assert!(prepare(&get(&config, ALL_NAMESPACES, "pods", "a")).is_err());
+    let config = kubeconfig(
+        &dir,
+        "http://127.0.0.1:9",
+        "    auth-provider:\n      name: oidc",
+    );
+    assert!(prepare(&get(&config, "web", "pods", "a"))
+        .err()
+        .unwrap()
+        .contains("auth-provider"));
+}
+
+#[test]
+fn missing_object_returns_the_server_error_once() {
+    let dir = Dir::new("missing-object");
+    let (url, seen) = serve(|_, _| {
+        let body = json!({"apiVersion":"v1","kind":"Status","status":"Failure",
+            "reason":"NotFound","message":"node missing","code":404});
+        Some((404, body.to_string()))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    assert_eq!(
+        run(&get(&config, "web", "nodes", "node-1")).unwrap_err(),
+        "Error from server (NotFound): node missing"
+    );
+    let calls = lock(&seen);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.starts_with("GET /api/v1/nodes/node-1 "));
 }
 
 #[test]
