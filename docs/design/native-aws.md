@@ -86,6 +86,7 @@ The native work needs seven AWS calls, an OAuth flow and a URL builder. None of 
 | `sso:GetRoleCredentials` (portal) | JSON | bearer `x-amz-sso_bearer_token` |
 | `sts:AssumeRole` (role chaining, MFA; phase 4) | Query API, XML | SigV4 |
 | Console sign-in: `signin.aws.amazon.com/federation?Action=getSigninToken` | GET, JSON | the session JSON in the query |
+| `sts:GetFederationToken` (console from long-term access keys) | Query API, XML | SigV4 |
 | EKS token: presigned `sts:GetCallerIdentity` with signed header `x-k8s-aws-id: <cluster>` | none sent; the URL is the token | SigV4 query presign, `k8s-aws-v1.` + unpadded base64url |
 
 Every option needs three things: an HTTPS transport, SHA-256 and HMAC-SHA-256 (SigV4 and PKCE),
@@ -258,7 +259,10 @@ deep-link to the open cluster
 than Granted's console home. Do not send `SessionDuration`, because AWS rejects it for
 role-chained credentials. The session must be the open context's profile: if it is not,
 `sign_in_for` runs first, as it does for kubectl today. The login URL then opens in the
-console browser, wrapped in the container URL when containers are on.
+console browser, wrapped in the container URL when containers are on. Long-term access keys have no session token, which `getSigninToken` needs: Pesto first
+calls `GetFederationToken` on the region's STS endpoint, named `pesto-<profile>`, with an
+allow-all inline session policy (without one the federated session has no permissions; with
+it, exactly the IAM user's own). The IAM user needs `sts:GetFederationToken`.
 
 **Import and exec plugin.** `DescribeCluster` returns the endpoint and CA data. A new writer in
 `kubeconfig.rs` adds the cluster, user and context through the existing `edit_files` path, which

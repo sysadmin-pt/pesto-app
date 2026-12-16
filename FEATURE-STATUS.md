@@ -48,7 +48,8 @@ the same start URL for the app run. When a browser approval's access token expir
 it with the refresh token AWS issued and opens the browser again only once AWS ends the SSO
 session; device-code sign-ins get no refresh token and ask each time. The console button signs in to the open cluster's EKS page and
 opens it in the browser chosen in Settings, optionally in a Firefox container named after the
-profile (through a container add-on you install separately).
+profile (through a container add-on you install separately). Profiles with long-term access keys open
+it through a federation token (the IAM user needs `sts:GetFederationToken`).
 
 ## Known limits
 - macOS on Apple Silicon only.
