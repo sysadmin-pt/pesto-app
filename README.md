@@ -1,3 +1,12 @@
+[![GitHub Stars](https://img.shields.io/github/stars/sysadmin-pt/pesto-app?style=social)](https://github.com/USERNAME/REPO/stargazers)
+[![GitHub Release](https://img.shields.io/github/v/release/sysadmin-pt/pesto-app?style=flat-square&color=blue)](https://github.com/USERNAME/REPO/releases/latest)
+[![Build Status](https://img.shields.io/github/actions/workflow/status/sysadmin-pt/pesto-app/ci.yml?branch=main&style=flat-square)](https://github.com/USERNAME/REPO/actions/workflows/WORKFLOW_FILE.yml)
+[![Homebrew Cask](https://img.shields.io/badge/Homebrew-brew%20install%20--cask%20sysadmin--pt%2Ftap%2Fpesto-fbb040?style=flat-square&logo=homebrew&logoColor=white)](https://github.com/sysadmin-pt/homebrew-tap)
+
+
+
+
+
 <p align="center">
   <img src="assets/pesto-logo.png" alt="Pesto" width="720">
 </p>
