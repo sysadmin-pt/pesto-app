@@ -21,6 +21,18 @@ Pesto reads the clusters you already have in your kubeconfig and puts them in on
 
 Pesto is an early release for Macs with Apple Silicon.
 
+With [Homebrew](https://brew.sh):
+
+```sh
+brew tap sysadmin-pt/tap
+brew trust --cask sysadmin-pt/tap/pesto
+brew install --cask sysadmin-pt/tap/pesto
+```
+
+`brew upgrade --cask pesto` moves to new releases. Homebrew only loads casks from taps outside its own after you trust them, which is what the second line does.
+
+Or install the DMG yourself:
+
 1. Download the latest `.dmg` from the [Releases](../../releases) page.
 2. Open it and drag **Pesto** into **Applications**.
 3. Open **Pesto** from Applications.
