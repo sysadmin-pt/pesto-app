@@ -1633,6 +1633,7 @@ impl App {
                 let destination = crate::aws::console_destination(&cluster.region, &cluster.name);
                 let login = crate::aws::console_login_url(
                     &credentials,
+                    &profile,
                     &cluster.region,
                     &destination,
                     cancel,

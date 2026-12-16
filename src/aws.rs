@@ -520,14 +520,24 @@ fn login_url(signin: &str, destination: &str, signin_token: &str) -> Zeroizing<S
     ))
 }
 /// A one-time console sign-in link for the session, opening `destination` in `region`'s
-/// partition. No `SessionDuration` is sent: AWS refuses it for role-chained sessions.
+/// partition. No `SessionDuration` is sent: AWS refuses it for role-chained sessions and
+/// for federation tokens. Long-term access keys, which the federation endpoint refuses,
+/// are first exchanged for a federation token named after `profile`.
 pub fn console_login_url(
     credentials: &Credentials,
+    profile: &str,
     region: &str,
     destination: &str,
     cancel: &AtomicBool,
 ) -> Result<Zeroizing<String>, String> {
     let (signin, _) = console_hosts(region);
+    let federated;
+    let credentials = if credentials.has_token() {
+        credentials
+    } else {
+        federated = federation_token(credentials, profile, region, cancel)?;
+        &federated
+    };
     let body = Zeroizing::new(send(
         signin,
         &signin_token_config(signin, credentials)?,
@@ -540,6 +550,55 @@ pub fn console_login_url(
         .filter(|t| !t.is_empty())
         .ok_or("AWS sign-in did not return a console sign-in token")?;
     Ok(login_url(signin, destination, token))
+}
+
+/// The inline session policy sent with GetFederationToken. Without one the federated
+/// session has no permissions; with it, the session has exactly the IAM user's own
+/// permissions, since a session policy can only narrow them.
+const FEDERATION_POLICY: &str =
+    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
+/// The federated user's name (2 to 32 of `[\w+=,.@-]`), shown in CloudTrail: `pesto-`
+/// and the profile, with other characters replaced.
+fn federation_name(profile: &str) -> String {
+    let clean: String = profile
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '+' | '=' | ',' | '.' | '@' | '-' => c,
+            _ => '-',
+        })
+        .collect();
+    format!("pesto-{clean}").chars().take(32).collect()
+}
+fn federation_request<'a>(profile: &str, region: &'a str) -> Request<'a> {
+    Request {
+        host: host("sts", region),
+        path: "/",
+        query: vec![
+            ("Action", "GetFederationToken".into()),
+            ("Version", "2011-06-15".into()),
+            ("Name", federation_name(profile)),
+            ("Policy", FEDERATION_POLICY.into()),
+        ],
+        region,
+        service: "sts",
+    }
+}
+/// Temporary credentials for an IAM user's long-term access keys (STS GetFederationToken),
+/// which the console federation endpoint accepts.
+fn federation_token(
+    credentials: &Credentials,
+    profile: &str,
+    region: &str,
+    cancel: &AtomicBool,
+) -> Result<Credentials, String> {
+    let region = region_name(region)?;
+    let body = call(&federation_request(profile, region), credentials, cancel).map_err(|e| {
+        format!(
+            "Cannot open the AWS console with this profile's access keys: {e}. \
+             The IAM user needs permission for sts:GetFederationToken."
+        )
+    })?;
+    assumed(&Zeroizing::new(body)).map(|(credentials, _)| credentials)
 }
 
 /// Regions enabled for the account (EC2 DescribeRegions), asked of us-east-1 as the AWS
@@ -1214,6 +1273,42 @@ mod tests {
             console_hosts("us-gov-west-1").0,
             "signin.amazonaws-us-gov.com"
         );
+    }
+    #[test]
+    fn long_term_keys_ask_sts_for_a_federation_token_first() {
+        assert_eq!(federation_name("dev"), "pesto-dev");
+        assert_eq!(federation_name("team/admin role"), "pesto-team-admin-role");
+        let long = federation_name(&"x".repeat(60));
+        assert_eq!(long.len(), 32);
+        assert!(long.starts_with("pesto-"));
+
+        let request = federation_request("dev", "eu-west-1");
+        assert_eq!(request.host, "sts.eu-west-1.amazonaws.com");
+        assert_eq!((request.region, request.service), ("eu-west-1", "sts"));
+        let url = request.url();
+        assert!(url.contains("Action=GetFederationToken"), "{url}");
+        assert!(url.contains("Name=pesto-dev"), "{url}");
+        // Without a session policy the federated session could do nothing at all.
+        let policy: Value = serde_json::from_str(FEDERATION_POLICY).unwrap();
+        assert_eq!(policy["Statement"][0]["Effect"], "Allow");
+        assert!(url.contains(&format!("Policy={}", encode(FEDERATION_POLICY))));
+        assert!(!url.contains("DurationSeconds"));
+        assert_eq!(
+            federation_request("dev", "cn-north-1").host,
+            "sts.cn-north-1.amazonaws.com.cn"
+        );
+
+        // The answer has the same Credentials shape as AssumeRole's.
+        let (credentials, _) = assumed(
+            "<GetFederationTokenResponse><GetFederationTokenResult><Credentials>\
+             <SessionToken>FED+TOKEN</SessionToken><SecretAccessKey>s</SecretAccessKey>\
+             <Expiration>2026-12-16T23:00:00Z</Expiration><AccessKeyId>ASIAFED</AccessKeyId>\
+             </Credentials></GetFederationTokenResult></GetFederationTokenResponse>",
+        )
+        .unwrap();
+        assert!(credentials.has_token());
+        let config = signin_token_config("signin.aws.amazon.com", &credentials).unwrap();
+        assert!(config.contains("ASIAFED") && config.contains("FED%2BTOKEN"));
     }
     #[test]
     fn config_values_cannot_break_out_of_their_line() {
