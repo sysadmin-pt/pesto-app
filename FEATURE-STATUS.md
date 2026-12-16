@@ -44,7 +44,9 @@ Choosing a profile from `~/.aws/config` signs in and lists the clusters. Support
 - Static keys from `~/.aws/credentials` or `~/.aws/config`.
 
 Credentials and SSO tokens are held in memory only, and one SSO approval covers every profile of
-the same start URL for the app run. The console button signs in to the open cluster's EKS page and
+the same start URL for the app run. When a browser approval's access token expires, Pesto renews
+it with the refresh token AWS issued and opens the browser again only once AWS ends the SSO
+session; device-code sign-ins get no refresh token and ask each time. The console button signs in to the open cluster's EKS page and
 opens it in the browser chosen in Settings, optionally in a Firefox container named after the
 profile (through a container add-on you install separately).
 

@@ -110,11 +110,31 @@ struct Client {
     secret: Zeroizing<String>,
     expires: u64,
 }
-/// An SSO access token, reused for every profile of the same start URL until it expires.
-struct Token {
-    key: (String, String),
+/// What CreateToken grants: an access token, its expiry (Unix seconds), and a refresh token
+/// when AWS gives one (browser sign-ins; device-code sign-ins get none).
+#[derive(Clone)]
+struct Grant {
     access: Zeroizing<String>,
     expires: u64,
+    refresh: Option<Zeroizing<String>>,
+}
+impl Grant {
+    fn fresh(&self, now: u64) -> bool {
+        self.expires > now + 60
+    }
+}
+/// An SSO grant, reused for every profile of the same start URL. It is kept past the access
+/// token's expiry while it holds a refresh token, which renews it without the browser.
+struct Token {
+    key: (String, String),
+    /// The client registration the refresh token belongs to.
+    flow: Flow,
+    grant: Grant,
+}
+impl Token {
+    fn usable(&self, now: u64) -> bool {
+        self.grant.fresh(now) || self.grant.refresh.is_some()
+    }
 }
 static CLIENTS: Mutex<Vec<Client>> = Mutex::new(Vec::new());
 static TOKENS: Mutex<Vec<Token>> = Mutex::new(Vec::new());
@@ -129,12 +149,18 @@ pub fn user_code() -> Option<String> {
     lock(&USER_CODE).clone()
 }
 /// Whether this run still holds an approval for `profile`'s start URL, so signing in to it
-/// opens no browser page.
+/// should open no browser page (unless AWS has since ended the SSO session).
 pub fn approved(profile: &SsoProfile) -> bool {
     let now = now_secs();
-    lock(&TOKENS).iter().any(|t| {
-        t.key.0 == profile.start_url && t.key.1 == profile.sso_region && t.expires > now + 60
-    })
+    lock(&TOKENS)
+        .iter()
+        .any(|t| t.key.0 == profile.start_url && t.key.1 == profile.sso_region && t.usable(now))
+}
+/// Holds `grant` for `key`, replacing what was held before.
+fn keep(key: (String, String), flow: Flow, grant: Grant) {
+    let mut tokens = lock(&TOKENS);
+    tokens.retain(|t| t.key != key);
+    tokens.push(Token { key, flow, grant });
 }
 /// Drops the SSO sign-ins of this run, so the next sign-in asks the browser again.
 pub fn forget() {
@@ -164,37 +190,72 @@ pub fn sign_in(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let key = (profile.start_url.clone(), profile.sso_region.clone());
-    let cached = {
+    let held = {
         let mut tokens = lock(&TOKENS);
-        tokens.retain(|t| t.expires > now_secs() + 60);
+        let now = now_secs();
+        tokens.retain(|t| t.usable(now));
         tokens
             .iter()
             .find(|t| t.key == key)
-            .map(|t| t.access.clone())
+            .map(|t| (t.flow, t.grant.clone()))
     };
-    if let Some(token) = cached {
-        match role_credentials(profile, &token, cancel)? {
-            Ok(session) => return Ok(session),
-            // Revoked or signed out elsewhere: approve again.
-            Err(_) => lock(&TOKENS).retain(|t| t.key != key),
+    if let Some((held_flow, grant)) = held {
+        if grant.fresh(now_secs()) {
+            if let Ok(session) = role_credentials(profile, &grant.access, cancel)? {
+                return Ok(session);
+            }
         }
+        // Expired, revoked or signed out elsewhere: renew without the browser when possible.
+        if let Some(refresh) = &grant.refresh {
+            if let Some(renewed) = renew(profile, held_flow, refresh, cancel)? {
+                if let Ok(session) = role_credentials(profile, &renewed.access, cancel)? {
+                    keep(key, held_flow, renewed);
+                    return Ok(session);
+                }
+            }
+        }
+        lock(&TOKENS).retain(|t| t.key != key);
     }
-    let (token, expires) = match flow {
+    let grant = match flow {
         Flow::Browser => approve_in_browser(profile, browser, cancel)?,
         Flow::DeviceCode => approve_with_code(profile, browser, cancel)?,
     };
-    let session = role_credentials(profile, &token, cancel)?.map_err(|_| {
+    let session = role_credentials(profile, &grant.access, cancel)?.map_err(|_| {
         format!(
             "AWS refused role {} in account {}. Check that your SSO user is assigned to it.",
             profile.role_name, profile.account_id
         )
     })?;
-    lock(&TOKENS).push(Token {
-        key,
-        access: token,
-        expires,
-    });
+    keep(key, flow, grant);
     Ok(session)
+}
+
+/// A new grant for `refresh` (CreateToken with the `refresh_token` grant), or `None` when
+/// AWS no longer accepts it, usually because the SSO session ended; the caller then asks the
+/// browser again. Network failures and cancelling are errors, as for any other request.
+fn renew(
+    profile: &SsoProfile,
+    flow: Flow,
+    refresh: &Zeroizing<String>,
+    cancel: &AtomicBool,
+) -> Result<Option<Grant>, String> {
+    let (client_id, secret) = client(profile, flow, cancel)?;
+    let body = json!({
+        "clientId": client_id,
+        "clientSecret": secret.as_str(),
+        "grantType": "refresh_token",
+        "refreshToken": refresh.as_str(),
+    });
+    match oidc(profile, "/token", &body, cancel)? {
+        Ok(answer) => Ok(Some(renewed_from(&answer, refresh)?)),
+        Err(_) => Ok(None),
+    }
+}
+/// The grant from a refresh answer, keeping `refresh` when AWS does not rotate it.
+fn renewed_from(answer: &Value, refresh: &Zeroizing<String>) -> Result<Grant, String> {
+    let mut grant = token_from(answer)?;
+    grant.refresh.get_or_insert_with(|| refresh.clone());
+    Ok(grant)
 }
 
 /// A JSON POST to the SSO OIDC service.
@@ -259,11 +320,15 @@ fn client(
     Ok((id, secret))
 }
 
-/// The access token and its expiry (Unix seconds) from a CreateToken answer.
-fn token_from(answer: &Value) -> Result<(Zeroizing<String>, u64), String> {
+/// The grant in a CreateToken answer.
+fn token_from(answer: &Value) -> Result<Grant, String> {
     let token = text(answer, "accessToken").ok_or("AWS SSO returned no access token")?;
     let lifetime = answer["expiresIn"].as_u64().unwrap_or(3600);
-    Ok((Zeroizing::new(token), now_secs() + lifetime))
+    Ok(Grant {
+        access: Zeroizing::new(token),
+        expires: now_secs() + lifetime,
+        refresh: text(answer, "refreshToken").map(Zeroizing::new),
+    })
 }
 
 /// `len` random bytes from the system.
@@ -304,7 +369,7 @@ fn approve_in_browser(
     profile: &SsoProfile,
     browser: &str,
     cancel: &AtomicBool,
-) -> Result<(Zeroizing<String>, u64), String> {
+) -> Result<Grant, String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("Cannot listen on 127.0.0.1 for the SSO approval: {e}"))?;
     let port = listener
@@ -542,7 +607,7 @@ fn approve_with_code(
     profile: &SsoProfile,
     browser: &str,
     cancel: &AtomicBool,
-) -> Result<(Zeroizing<String>, u64), String> {
+) -> Result<Grant, String> {
     let (client_id, secret) = client(profile, Flow::DeviceCode, cancel)?;
     let body = json!({"clientId": client_id, "clientSecret": secret.as_str(), "startUrl": profile.start_url});
     let start = oidc(profile, "/device_authorization", &body, cancel)?
@@ -697,14 +762,74 @@ region = us-east-1.evil.example
         };
         let held = profile("https://approved-test.awsapps.com/start");
         assert!(!approved(&held));
-        lock(&TOKENS).push(Token {
-            key: (held.start_url.clone(), held.sso_region.clone()),
+        let key = (held.start_url.clone(), held.sso_region.clone());
+        let grant = |expires: u64, refresh: Option<&str>| Grant {
             access: Zeroizing::new("token".into()),
-            expires: now_secs() + 3600,
-        });
+            expires,
+            refresh: refresh.map(|r| Zeroizing::new(r.to_owned())),
+        };
+        keep(key.clone(), Flow::Browser, grant(now_secs() + 3600, None));
         assert!(approved(&held));
         assert!(!approved(&profile("https://other-test.awsapps.com/start")));
-        lock(&TOKENS).retain(|t| t.key.0 != held.start_url);
+
+        // An expired access token still counts while a refresh token can renew it...
+        keep(
+            key.clone(),
+            Flow::Browser,
+            grant(now_secs(), Some("refresh")),
+        );
+        assert!(approved(&held));
+        assert_eq!(
+            lock(&TOKENS).iter().filter(|t| t.key == key).count(),
+            1,
+            "keep replaces the earlier grant"
+        );
+        // ...but not without one.
+        keep(key.clone(), Flow::DeviceCode, grant(now_secs(), None));
+        assert!(!approved(&held));
+        lock(&TOKENS).retain(|t| t.key != key);
+    }
+
+    #[test]
+    fn grants_carry_the_refresh_token_and_keep_it_when_not_rotated() {
+        let first = token_from(&json!({
+            "accessToken": "access-1",
+            "expiresIn": 3600,
+            "refreshToken": "refresh-1",
+        }))
+        .unwrap();
+        assert_eq!(first.access.as_str(), "access-1");
+        assert!(first.fresh(now_secs()));
+        assert_eq!(
+            first.refresh.as_deref().map(String::as_str),
+            Some("refresh-1")
+        );
+
+        let device = token_from(&json!({"accessToken": "access", "expiresIn": 3600})).unwrap();
+        assert!(device.refresh.is_none());
+
+        let old = Zeroizing::new("refresh-1".to_owned());
+        let kept =
+            renewed_from(&json!({"accessToken": "access-2", "expiresIn": 3600}), &old).unwrap();
+        assert_eq!(kept.access.as_str(), "access-2");
+        assert_eq!(
+            kept.refresh.as_deref().map(String::as_str),
+            Some("refresh-1")
+        );
+        let rotated = renewed_from(
+            &json!({"accessToken": "access-3", "expiresIn": 3600, "refreshToken": "refresh-2"}),
+            &old,
+        )
+        .unwrap();
+        assert_eq!(
+            rotated.refresh.as_deref().map(String::as_str),
+            Some("refresh-2")
+        );
+
+        assert!(renewed_from(&json!({"error": "invalid_grant"}), &old).is_err());
+        assert!(!token_from(&json!({"accessToken": "a", "expiresIn": 30}))
+            .unwrap()
+            .fresh(now_secs()));
     }
 
     #[test]
