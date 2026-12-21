@@ -37,6 +37,8 @@ pub enum JobKind {
     CloudDiscover,
     CloudConnect,
     InstallTools,
+    /// Tool versions, newest releases and the open cluster's version, for the Tools window.
+    CheckTools,
 }
 impl JobKind {
     pub fn label(self) -> &'static str {
@@ -62,6 +64,7 @@ impl JobKind {
             Self::CloudDiscover => "Cluster discovery",
             Self::CloudConnect => "Cluster import",
             Self::InstallTools => "Tool setup",
+            Self::CheckTools => "Checking tools",
         }
     }
     pub fn is_sign_in(self) -> bool {

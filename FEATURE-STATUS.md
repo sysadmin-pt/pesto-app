@@ -16,6 +16,10 @@ a live-cluster certification or a promise of future features.
   busiest pods, when metrics-server is installed.
 - **Port forwarding**, scale, restart and delete, each confirmed before it runs.
 - **Tools**: if `kubectl` or `helm` are missing, Pesto can download them with verified checksums.
+  The Tools window shows each tool's version, offers **Update** for the ones Pesto downloaded when a
+  newer release exists, and warns when `kubectl` is more than one minor version away from the open
+  cluster, with a button to download the matching `kubectl` minor (replacing Pesto's own copy only).
+  Tools you installed yourself are never changed.
 - **Native API reads** (experimental, off by default): with **Read resource lists and YAML through the
   Kubernetes API** on in Connection settings, resource pages, object YAML, the namespace list and the
   Pods tab are read from the API server instead of `kubectl get`. Command history still shows the

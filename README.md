@@ -45,7 +45,7 @@ Or install the DMG yourself:
 
 Pesto is signed with a Developer ID and notarized by Apple, so macOS opens it like any other app you download.
 
-If `kubectl` or `helm` are missing, choose **Set up tools** in the top bar and Pesto downloads them for you. For Amazon EKS, Pesto signs in to AWS profiles (SSO, roles assumed from another profile with MFA, `credential_process` and access keys), lists clusters and imports them itself; neither the AWS CLI nor Granted is needed. Contexts imported with the AWS CLI before keep using it in kubectl until you switch them with **Use Pesto credentials** on the Cloud page.
+If `kubectl` or `helm` are missing, choose **Set up tools** in the top bar and Pesto downloads them for you. The Tools window also shows their versions, updates the copies Pesto downloaded, and warns when `kubectl` is more than one minor version away from the cluster you have open. For Amazon EKS, Pesto signs in to AWS profiles (SSO, roles assumed from another profile with MFA, `credential_process` and access keys), lists clusters and imports them itself; neither the AWS CLI nor Granted is needed. Contexts imported with the AWS CLI before keep using it in kubectl until you switch them with **Use Pesto credentials** on the Cloud page.
 
 ## Amazon EKS and the AWS console
 
