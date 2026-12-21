@@ -80,7 +80,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleIconFile</key><string>Pesto</string>
 <key>CFBundleShortVersionString</key><string>${version}</string>
 <key>CFBundleVersion</key><string>${version}</string>
-<key>LSMinimumSystemVersion</key><string>11.0</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
