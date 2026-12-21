@@ -902,21 +902,36 @@ impl App {
         if !self.tools_open {
             return;
         }
-        let mut open = self.tools_open;
         let busy = self.jobs.running(JobKind::InstallTools);
+        let checking = self.jobs.running(JobKind::CheckTools);
+        // Look again when the window opens, the context changes, or tools were installed.
+        if !busy
+            && !checking
+            && self.tool_check_for.as_deref() != Some(self.settings.context.as_str())
+        {
+            self.check_tools();
+        }
+        let mut open = self.tools_open;
         let missing = self.tools_missing();
         let mut download = false;
+        let mut check = false;
+        let mut replace: Option<(&'static str, crate::tools::Wanted)> = None;
+        // The report only describes the open context once its check has answered.
+        let report = self
+            .tool_report
+            .as_ref()
+            .filter(|r| r.context == self.settings.context);
         egui::Window::new("Tools")
             .id(egui::Id::new("tools"))
             .open(&mut open)
             .anchor(egui::Align2::RIGHT_TOP, [-12., 96.])
-            .default_width(560.)
+            .default_width(620.)
             .resizable(true)
             .collapsible(false)
             .frame(crate::dialogs::float_frame())
             .show(ctx, |ui| {
                 egui::Grid::new("tools-grid")
-                    .num_columns(3)
+                    .num_columns(4)
                     .spacing([18., 8.])
                     .show(ui, |ui| {
                         for tool in &self.tools {
@@ -927,6 +942,27 @@ impl App {
                                 None => ("Missing", WARN),
                             };
                             theme::pill(ui, status, color);
+                            let version = report.and_then(|r| r.installed(tool.name));
+                            match (version, report.and_then(|r| r.update(tool.name))) {
+                                (Some(version), Some(newer)) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(version).monospace().size(12.).color(INK_DIM));
+                                        ui.label(RichText::new(format!("{newer} available")).size(11.5).color(WARN));
+                                        if tool.downloaded() {
+                                            let update = egui::Button::new(RichText::new("Update").size(11.5));
+                                            if ui.add_enabled(!busy, update).clicked() {
+                                                replace = Some((tool.name, crate::tools::Wanted::Latest));
+                                            }
+                                        }
+                                    });
+                                }
+                                (Some(version), None) => {
+                                    ui.label(RichText::new(version).monospace().size(12.).color(INK_DIM));
+                                }
+                                (None, _) => {
+                                    ui.label(RichText::new("—").color(INK_FAINT));
+                                }
+                            }
                             match &tool.path {
                                 Some(path) => ui.add(
                                     egui::Label::new(
@@ -940,30 +976,80 @@ impl App {
                         }
                     });
                 ui.add_space(10.);
-                if !missing.is_empty() {
-                    let label = if busy {
-                        "Downloading…".to_owned()
-                    } else {
-                        format!("Download {}", missing.join(" and "))
-                    };
-                    let button = egui::Button::new(RichText::new(label).font(theme::display(13.)).color(CANVAS))
-                        .fill(BASIL)
-                        .stroke(egui::Stroke::NONE);
-                    if ui.add_enabled(!busy, button).clicked() {
-                        download = true;
+                if let Some(report) = report {
+                    if let Some((text, warning)) = crate::tools::skew_message(report) {
+                        let color = if warning { WARN } else { INK_DIM };
+                        ui.label(RichText::new(text).size(12.).color(color));
+                        let kubectl_ours = self
+                            .tools
+                            .iter()
+                            .find(|t| t.name == "kubectl")
+                            .is_some_and(|t| t.downloaded());
+                        if let (Some(_), Some((major, minor))) =
+                            (report.kubectl_out_of_skew(), report.cluster_minor())
+                        {
+                            if kubectl_ours {
+                                let label = format!("Download kubectl {major}.{minor} for this cluster");
+                                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                                    replace = Some(("kubectl", crate::tools::Wanted::Minor(major, minor)));
+                                }
+                                ui.label(
+                                    RichText::new("It replaces Pesto's copy of kubectl, which every cluster uses.")
+                                        .size(11.5)
+                                        .color(INK_FAINT),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Your kubectl was installed outside Pesto. Install kubectl {major}.{minor} yourself and choose it in Settings, or leave it as is."
+                                    ))
+                                    .size(11.5)
+                                    .color(INK_FAINT),
+                                );
+                            }
+                        }
+                        ui.add_space(6.);
                     }
-                    ui.label(
-                        RichText::new(
-                            "Downloads come from the official sources and are checked against their published checksums.",
-                        )
-                        .size(11.5)
-                        .color(INK_FAINT),
-                    );
+                    for problem in &report.problems {
+                        ui.label(RichText::new(problem).size(11.5).color(INK_FAINT));
+                    }
                 }
+                ui.horizontal(|ui| {
+                    if !missing.is_empty() {
+                        let label = if busy {
+                            "Downloading…".to_owned()
+                        } else {
+                            format!("Download {}", missing.join(" and "))
+                        };
+                        let button = egui::Button::new(RichText::new(label).font(theme::display(13.)).color(CANVAS))
+                            .fill(BASIL)
+                            .stroke(egui::Stroke::NONE);
+                        if ui.add_enabled(!busy, button).clicked() {
+                            download = true;
+                        }
+                    }
+                    let label = if checking { "Checking…" } else { "Check for updates" };
+                    if ui.add_enabled(!busy && !checking, egui::Button::new(label)).clicked() {
+                        check = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Downloads come from the official sources and are checked against their published checksums. Pesto only updates the tools it downloaded.",
+                    )
+                    .size(11.5)
+                    .color(INK_FAINT),
+                );
             });
         self.tools_open = open;
         if download {
             self.install_tools();
+        }
+        if let Some((tool, wanted)) = replace {
+            self.replace_tool(tool, wanted);
+        }
+        if check {
+            self.check_tools();
         }
     }
     /// Health of the open cluster, for the switcher dot: colour, and whether it is live.

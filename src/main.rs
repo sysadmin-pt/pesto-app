@@ -476,6 +476,11 @@ struct App {
     /// Where each tool was found; the top bar and the Tools window show it.
     tools: Vec<tools::ToolStatus>,
     tools_open: bool,
+    /// The last look at tool versions and the open cluster's version (Tools window).
+    tool_report: Option<tools::Report>,
+    /// The context the last check was started for; the Tools window checks again when the
+    /// open context differs, and after tools are installed.
+    tool_check_for: Option<String>,
     last_refresh: Instant,
     auto_refresh: bool,
     reveal: bool,
@@ -573,6 +578,8 @@ impl Default for App {
             usage: metrics::Usage::default(),
             tools: tools::status(),
             tools_open: false,
+            tool_report: None,
+            tool_check_for: None,
             last_refresh: Instant::now(),
             auto_refresh: false,
             reveal: false,
@@ -759,6 +766,35 @@ impl App {
             args,
             false,
             tools::install_missing,
+        );
+    }
+    /// Replaces Pesto's own copy of a tool: the newest release, or kubectl matching a cluster.
+    fn replace_tool(&mut self, tool: &'static str, wanted: tools::Wanted) {
+        self.jobs.start_task(
+            &self.ctx,
+            JobKind::InstallTools,
+            "curl",
+            vec![tool.to_owned()],
+            false,
+            move |flag| tools::replace(tool, wanted, flag),
+        );
+    }
+    /// Looks up tool versions, the newest releases and the open cluster's version.
+    fn check_tools(&mut self) {
+        let context = self.settings.context.clone();
+        let server_args = (!context.is_empty())
+            .then(|| backend::kube_read_args(&context, &self.settings.config, ""));
+        let mut shown = server_args.clone().unwrap_or_default();
+        shown.extend(["version".into(), "-o".into(), "json".into()]);
+        let aws = self.aws_env("kubectl", &shown);
+        self.tool_check_for = Some(context.clone());
+        self.jobs.start_task(
+            &self.ctx,
+            JobKind::CheckTools,
+            "kubectl",
+            shown,
+            false,
+            move |flag| tools::check(context, server_args, aws, flag),
         );
     }
     fn launch(&mut self, kind: JobKind, program: &str, args: Vec<String>, input: Option<String>) {
@@ -1073,7 +1109,12 @@ impl App {
                 self.cloud.status = "Sign-in failed; retry to renew your session.".into();
             }
             JobKind::CloudConnect => self.cloud.pending = None,
-            JobKind::InstallTools => self.tools = tools::status(),
+            JobKind::InstallTools => {
+                self.tools = tools::status();
+                self.tool_check_for = None;
+            }
+            // Shown in the Tools window, which can check again; not worth a toast.
+            JobKind::CheckTools => return,
             JobKind::Diff => self.diff = error.trim().to_owned(),
             JobKind::Cleanup => {
                 if let Some(pod) = self.finish_cleanup() {
@@ -1167,8 +1208,13 @@ impl App {
                 }
                 Err(e) => self.fail(e),
             },
+            JobKind::CheckTools => match serde_json::from_str::<tools::Report>(&s) {
+                Ok(report) => self.tool_report = Some(report),
+                Err(e) => self.fail(format!("Checking tools: {e}")),
+            },
             JobKind::InstallTools => {
                 self.tools = tools::status();
+                self.tool_check_for = None;
                 self.say(s);
                 self.load_contexts();
             }
