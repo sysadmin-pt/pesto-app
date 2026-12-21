@@ -1,4 +1,8 @@
-# Native Kubernetes client (issue #3): design
+# Native Kubernetes client: design
+
+Tracked on GitHub as sysadmin-pt/pesto-app#2, with sub-issues #8 to #15. The issue numbers
+this document used when it was written ("issue #3" for this work, "issue #2" for native AWS)
+came from an earlier tracker and do not match GitHub.
 
 Status: accepted on 2026-11-22. The owner approved every recommendation in section 11, including the dependencies in D2. Section 12 lists the branches that carry it out.
 Measured on 2026-11-22, Apple M2 Max, cargo 1.100.0, against `main` at `ae6f7a9`.
@@ -29,7 +33,7 @@ Goals, in priority order:
   "Run kubectl" dialog and (by recommendation) apply/diff keep using it.
 - Replacing Helm. Install and upgrade need Helm's Go templates. Listing releases natively is
   possible but is not part of this plan.
-- Native AWS (issue #2). This design only makes sure an EKS exec plugin keeps getting the
+- Native AWS (`docs/design/native-aws.md`). This design only makes sure an EKS exec plugin keeps getting the
   in-memory AWS session the way it does today.
 - Browsing CRD instances, discovery-driven pages, or controller-style caches.
 
@@ -374,7 +378,7 @@ All nine were approved as recommended on 2026-11-22.
 
 ## 12. Implementation branches
 
-Local branches, not pushed. Each is one PR, and they merge in this order:
+Each was one PR, merged in this order; all four are on `main`, and native lists shipped in 0.5.0:
 
 | Branch | Decision | Contents |
 |---|---|---|
@@ -384,3 +388,22 @@ Local branches, not pushed. Each is one PR, and they merge in this order:
 | `native-lists` | D2–D4, D6 | The first slice (section 9). Uses kube 5.1 with `client`, `config`, `rustls-tls` and `ring` only, k8s-openapi 0.29 and tokio. It adds 88 crates and 7.9 MB unstripped (6.2 MB stripped with `strip-release`). Behind the setting **Read resource lists through the Kubernetes API**, off by default. Exec plugins run through `backend::run_plugin`. Unsupported setups fall back to kubectl with a note. Tests use a local fake API server and script plugins. Stacked on `kube-op`. |
 
 Before the default changes (D4), the manual test list in section 10 still has to pass against real clusters: EKS through `aws eks get-token`, a kind or minikube cluster, and a context with a client certificate.
+
+## 13. Progress after the first slice
+
+Later phases are GitHub sub-issues of #2. As of 2026-12-21:
+
+| Phase | GitHub issue | State |
+|---|---|---|
+| 1. Lists and namespaces | (first slice) | Merged, behind the setting |
+| 2. Detail get | #8 | Merged (#37) |
+| 3. Metrics | #10 | Merged (#34) |
+| Pods tab on `KubeOp` | #11 | Merged (#33) |
+| 4. Logs | #9 | Open |
+| 5. Watch | #14 | Open; depends on #15 |
+| 6. Writes | #12 | Open; asks for server-side apply, which D5 recommended against |
+| 7. Exec and port-forward | #13 | Open; needs the `ws` feature (section 6) |
+| API reads by default (D4) | #15 | Open |
+
+The setting is still off by default, so until #15 lands every read runs through kubectl for
+users who have not turned it on.
