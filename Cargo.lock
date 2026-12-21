@@ -2780,6 +2780,7 @@ version = "0.6.3"
 dependencies = [
  "base64 0.23.1",
  "eframe",
+ "http",
  "image",
  "k8s-openapi",
  "kube",
