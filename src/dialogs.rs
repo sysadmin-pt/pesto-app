@@ -864,9 +864,12 @@ impl App {
                         self.stop_terminal();
                     }
                 } else if primary_button(ui, "Open shell").clicked() {
-                    let mut a = self.selected_base();
-                    a.extend(interactive_shell_args(resource, name, &self.container));
-                    self.open_shell(Pending::kubectl("Open container shell in embedded terminal", a).terminal());
+                    let op = KubeOp::Shell {
+                        target: self.selected_target(),
+                        pod: name.to_owned(),
+                        container: self.container.clone(),
+                    };
+                    self.open_shell(Pending::shell("Open container shell in embedded terminal", op));
                 }
                 if ghost_button(ui, "Debug…")
                     .on_hover_text("For images without a shell: attaches a BusyBox container to the running pod")
@@ -1160,7 +1163,7 @@ impl App {
                         if ui
                             .checkbox(
                                 &mut self.settings.api_reads,
-                                "Read resource lists and YAML through the Kubernetes API",
+                                "Use the Kubernetes API for reads, shells and port forwards",
                             )
                             .changed()
                         {
@@ -1168,7 +1171,7 @@ impl App {
                             self.save();
                         }
                         ui.label(RichText::new("Overview charts use the Metrics API when this setting is enabled.").size(12.).color(INK_FAINT));
-                        ui.label(RichText::new("Experimental. Resource pages, object YAML, the namespace list and the Pods tab are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
+                        ui.label(RichText::new("Experimental. Resource pages, object YAML, the namespace list and the Pods tab are read directly, without starting kubectl for each refresh. Container shells and port forwards connect to the API server directly too. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
                         }
                         SettingsTab::Eks => {
                         eyebrow(ui, "Amazon EKS");

@@ -384,3 +384,35 @@ Local branches, not pushed. Each is one PR, and they merge in this order:
 | `native-lists` | D2–D4, D6 | The first slice (section 9). Uses kube 5.1 with `client`, `config`, `rustls-tls` and `ring` only, k8s-openapi 0.29 and tokio. It adds 88 crates and 7.9 MB unstripped (6.2 MB stripped with `strip-release`). Behind the setting **Read resource lists through the Kubernetes API**, off by default. Exec plugins run through `backend::run_plugin`. Unsupported setups fall back to kubectl with a note. Tests use a local fake API server and script plugins. Stacked on `kube-op`. |
 
 Before the default changes (D4), the manual test list in section 10 still has to pass against real clusters: EKS through `aws eks get-token`, a kind or minikube cluster, and a context with a client certificate.
+
+## 13. Shells and port forwards (issue #13)
+
+Added on 2026-12-21, after the first slice. Section 8 recommended keeping shells on kubectl and
+making port-forward optional; this section records what was built and what it costs.
+
+- **Dependency:** kube's `ws` feature (WebSocket `exec`/`attach`/`portforward`), plus the tokio
+  features `net`, `io-util` and `sync` (no new crates). `ws` adds 13 crates to `Cargo.lock`:
+  tokio-tungstenite and tungstenite 0.30 (MIT, MIT OR Apache-2.0) and their handshake helpers
+  sha1, digest, block-buffer, crypto-common, cpufeatures, const-oid, hybrid-array, rand,
+  rand_core, chacha20 (MIT OR Apache-2.0) and data-encoding (MIT). No C code. Section 6
+  measured `ws` at +0.4 MB stripped and +4 s clean build. The fake API server in the tests uses
+  `tokio-tungstenite` and `futures` as dev-dependencies, both already in the tree.
+- **Protocol:** WebSocket with the `v5.channel.k8s.io` subprotocol, falling back to
+  `v4.channel.k8s.io`, as kube negotiates it (v5 adds stream close and came with Kubernetes
+  1.30, when kubectl started moving from SPDY to WebSockets). SPDY was not considered: there is
+  no maintained Rust client. Older and managed API servers (EKS, GKE, AKS, kind) are still to be
+  checked by hand; see the issue #13 notes on what only a real cluster shows.
+- **Setting:** the existing API setting (renamed **Use the Kubernetes API for reads, shells and
+  port forwards**), off by default. Contexts the API path cannot handle (proxy, auth-provider,
+  impersonation, interactive plugin, several kubeconfig files, all-namespaces) fall back to
+  kubectl with a note.
+- **Shells:** only **Open shell** (`exec -it <pod> [-c c] -- /bin/sh`). `terminal::Session`
+  gained a second transport, `RemoteShell` (channels for input, resizes, output and the exit
+  status); the Ghostty VT, paste, selection and key encoding are unchanged. The remote TTY's
+  line discipline handles Ctrl-C. Node shells, **Debug…** (ephemeral containers) and the
+  free-form Shell tab keep kubectl: they need `kubectl debug`'s behaviour.
+- **Port forwards:** a listener on `127.0.0.1:<local>` bound before the forward is listed, one
+  WebSocket per accepted connection (the protocol carries one stream per port and socket), and
+  kubectl's pod choice for services and deployments. Differences from kubectl: the pod is only
+  found to be gone on the next connection (kubectl notices at once through its SPDY session),
+  and the target pod is chosen once, at start, as kubectl does.
