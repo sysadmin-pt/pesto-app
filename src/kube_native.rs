@@ -1,21 +1,24 @@
-//! Resource lists, single-object YAML and Overview metrics over the Kubernetes API instead of
-//! `kubectl get`/`kubectl top` (issues #3, #8 and #10; see docs/design/native-kube-client.md).
+//! Resource lists, single-object YAML, Overview metrics and pod logs over the Kubernetes API
+//! instead of `kubectl get`/`kubectl top`/`kubectl logs` (issues #3, #8, #9 and #10; see
+//! docs/design/native-kube-client.md).
 //!
 //! [`prepare`] runs on the UI thread and decides whether a [`KubeOp`] can be answered
 //! natively; anything it cannot handle the way kubectl does falls back to kubectl with a
 //! reason. [`Prepared::run`] runs on the job's thread and answers with the JSON or YAML
-//! `kubectl get` prints, or typed usage for the Overview charts.
+//! `kubectl get` prints, the text `kubectl logs` prints, or typed usage for the Overview
+//! charts. [`Prepared::follow`] streams followed logs line by line.
 //!
 //! Credentials: exec plugins (`aws eks get-token`, …) are run by Pesto through
 //! [`backend::run_plugin`], never by kube, so they keep the app's timeout, cancellation and
 //! process-group stop, get the context's in-memory AWS session, and their environment never
 //! reaches an error message. kube only ever sees the resulting token or client certificate.
-use crate::backend::{self, AwsEnv, ListSelector, ALL_NAMESPACES};
+use crate::backend::{self, AwsEnv, ListSelector, ALL_CONTAINERS, ALL_NAMESPACES, LOG_LINES};
 use crate::jobs::JobOutput;
 use crate::kube_op::KubeOp;
 use base64::Engine as _;
+use futures::{AsyncBufRead, AsyncBufReadExt as _};
 use kube::config::{ExecConfig, ExecInteractiveMode, KubeConfigOptions, Kubeconfig};
-use kube::core::{params::ListParams, Request};
+use kube::core::{params::ListParams, subresource::LogParams, Request};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,12 +115,62 @@ pub struct Prepared {
     name: Option<String>,
     kind: &'static str,
     api_version: &'static str,
-    /// [`REQUEST_TIMEOUT`]; shorter in tests.
+    /// Set for `kubectl logs`; `name` is then the pod.
+    logs: Option<LogRead>,
+    /// [`REQUEST_TIMEOUT`]; shorter in tests. For followed logs it bounds getting the
+    /// streams open, not how long they stay open.
     timeout: Duration,
 }
+
+/// What `kubectl logs` was asked for. `container` is a name, empty for the pod's default
+/// container, or [`ALL_CONTAINERS`].
+struct LogRead {
+    container: String,
+    previous: bool,
+    follow: bool,
+}
+impl LogRead {
+    /// The container is only known after reading the pod.
+    fn needs_pod(&self) -> bool {
+        matches!(self.container.as_str(), "" | ALL_CONTAINERS)
+    }
+    /// `--tail=500`, `--previous` and `--follow` as log query parameters.
+    fn params(&self, container: Option<&str>) -> LogParams {
+        LogParams {
+            container: container.map(str::to_owned),
+            follow: self.follow,
+            previous: self.previous,
+            tail_lines: Some(LOG_LINES.into()),
+            ..Default::default()
+        }
+    }
+}
+
 impl Prepared {
     /// `GET <path>`, for the history tooltip.
     pub fn request_line(&self) -> String {
+        if let (Some(logs), Some(pod)) = (&self.logs, &self.name) {
+            let fixed = (!logs.needs_pod()).then_some(logs.container.as_str());
+            let uri = Request::new(&self.path)
+                .logs(pod, &logs.params(fixed))
+                // kube-core writes `log?&container=…`; the server ignores the empty pair,
+                // and the history shows the URL without it.
+                .map(|r| r.uri().to_string().replacen("?&", "?", 1))
+                .unwrap_or_else(|_| format!("{}/{pod}/log", self.path));
+            return match logs.container.as_str() {
+                ALL_CONTAINERS => {
+                    format!(
+                        "GET {}/{pod}\nGET {uri}&container=<each container>",
+                        self.path
+                    )
+                }
+                "" => format!(
+                    "GET {}/{pod}\nGET {uri}&container=<default container>",
+                    self.path
+                ),
+                _ => format!("GET {uri}"),
+            };
+        }
         if let Some(name) = &self.name {
             return format!("GET {}/{name}", self.path);
         }
@@ -142,6 +195,7 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
             .copied()
             .ok_or_else(|| format!("{resource} is not in the API table"))
     };
+    let mut logs = None;
     let (target, resource, prefix, kind, namespaced, selector, name) = match op {
         KubeOp::Top {
             target,
@@ -175,9 +229,31 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
                 Some(name.clone()),
             )
         }
-        _ => {
-            return Err(
-                "only lists, single objects and metrics are read through the API so far".into(),
+        KubeOp::Logs {
+            target,
+            pod,
+            container,
+            previous,
+            follow,
+        } => {
+            // Container names are DNS-1123 labels; anything else is left to kubectl.
+            if !matches!(container.as_str(), "" | ALL_CONTAINERS) && !is_dns_label(container) {
+                return Err("unsupported container name".into());
+            }
+            logs = Some(LogRead {
+                container: container.clone(),
+                previous: *previous,
+                follow: *follow,
+            });
+            let (plural, prefix, kind, namespaced) = table("pods")?;
+            (
+                target,
+                plural,
+                prefix,
+                kind,
+                namespaced,
+                &None,
+                Some(pod.clone()),
             )
         }
     };
@@ -280,6 +356,7 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
         name,
         kind,
         api_version,
+        logs,
         timeout: REQUEST_TIMEOUT,
     })
 }
@@ -435,6 +512,19 @@ impl Prepared {
     fn read(&self, client: &kube::Client, cancel: &AtomicBool) -> Result<JobOutput, Failure> {
         let rt = runtime().map_err(Failure::Other)?;
         let work = async {
+            if let (Some(logs), Some(pod)) = (&self.logs, &self.name) {
+                // Containers one after another, like `kubectl logs --all-containers`.
+                let mut text = String::new();
+                for (container, prefix) in self.log_sources(client, pod, logs).await? {
+                    let reader = self.open_log(client, pod, logs, &container).await?;
+                    each_line(std::pin::pin!(reader), &prefix, |line| {
+                        text.push_str(&line);
+                        true
+                    })
+                    .await?;
+                }
+                return Ok(JobOutput::Text(text));
+            }
             if let Some(name) = &self.name {
                 let request = Request::new(&self.path)
                     .get(name, &Default::default())
@@ -460,17 +550,192 @@ impl Prepared {
                 ))),
             }
         };
+        rt.block_on(self.deadline(cancel, work))
+    }
+
+    /// `work` under [`Self::timeout`], stopping as soon as `cancel` is set.
+    async fn deadline<T>(
+        &self,
+        cancel: &AtomicBool,
+        work: impl std::future::Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        tokio::select! {
+            result = tokio::time::timeout(self.timeout, work) => result.unwrap_or_else(|_| {
+                Err(Failure::Other(format!(
+                    "Unable to connect to the server: no answer within {} seconds",
+                    self.timeout.as_secs()
+                )))
+            }),
+            () = cancelled(cancel) => Err(Failure::Other("cancelled".into())),
+        }
+    }
+
+    /// Streams a followed log like `kubectl logs --follow`: every line goes to `emit` as it
+    /// arrives, with kubectl's `[pod/<pod>/<container>] ` prefix when all containers are
+    /// followed at once. Returns when every stream has ended, `emit` returns false (nobody
+    /// is reading any more), or `cancel` is set. Runs on the stream's own thread.
+    pub fn follow(
+        self,
+        cancel: &AtomicBool,
+        aws: &AwsEnv,
+        emit: &dyn Fn(String) -> bool,
+    ) -> Result<(), String> {
+        let (client, cached) = self.client(cancel, aws)?;
+        match self.stream(&client, cancel, emit) {
+            // Rejected before any line arrived: get a new token once, like `run`.
+            Err(Failure::Unauthorized(_)) if cached => {
+                lock(credentials()).remove(&self.cache_key);
+                let (client, _) = self.client(cancel, aws)?;
+                self.stream(&client, cancel, emit)
+                    .map_err(Failure::into_message)
+            }
+            other => other.map_err(Failure::into_message),
+        }
+    }
+
+    fn stream(
+        &self,
+        client: &kube::Client,
+        cancel: &AtomicBool,
+        emit: &dyn Fn(String) -> bool,
+    ) -> Result<(), Failure> {
+        let (Some(logs), Some(pod)) = (&self.logs, &self.name) else {
+            return Err(Failure::Other("not a log read".into()));
+        };
+        let rt = runtime().map_err(Failure::Other)?;
         rt.block_on(async {
+            // Opening the streams has the usual deadline; reading them has none.
+            let open = async {
+                let mut readers = Vec::new();
+                for (container, prefix) in self.log_sources(client, pod, logs).await? {
+                    let reader = self.open_log(client, pod, logs, &container).await?;
+                    readers.push((Box::pin(reader), prefix));
+                }
+                Ok(readers)
+            };
+            let readers = self.deadline(cancel, open).await?;
+            // All containers at once, like kubectl does when following several.
+            let all = futures::future::try_join_all(
+                readers
+                    .into_iter()
+                    .map(|(reader, prefix)| async move { each_line(reader, &prefix, emit).await }),
+            );
             tokio::select! {
-                result = tokio::time::timeout(self.timeout, work) => result.unwrap_or_else(|_| {
-                    Err(Failure::Other(format!(
-                        "Unable to connect to the server: no answer within {} seconds",
-                        self.timeout.as_secs()
-                    )))
-                }),
+                result = all => result.map(drop),
                 () = cancelled(cancel) => Err(Failure::Other("cancelled".into())),
             }
         })
+    }
+
+    /// The containers to read and the prefix for each one's lines: the named container, or
+    /// what kubectl picks from the pod (its default container, or every container).
+    async fn log_sources(
+        &self,
+        client: &kube::Client,
+        pod: &str,
+        logs: &LogRead,
+    ) -> Result<Vec<(String, Option<String>)>, Failure> {
+        if !logs.needs_pod() {
+            return Ok(vec![(logs.container.clone(), None)]);
+        }
+        let request = Request::new(&self.path)
+            .get(pod, &Default::default())
+            .map_err(|e| Failure::Other(e.to_string()))?;
+        let text = client.request_text(request).await.map_err(Failure::from)?;
+        let object: Value = serde_json::from_str(&text)
+            .map_err(|e| Failure::Other(format!("Invalid cluster response: {e}")))?;
+        let names = log_containers(&object, &logs.container).map_err(Failure::Other)?;
+        let all = logs.container == ALL_CONTAINERS;
+        Ok(names
+            .into_iter()
+            .map(|c| {
+                let prefix = all.then(|| format!("[pod/{pod}/{c}] "));
+                (c, prefix)
+            })
+            .collect())
+    }
+
+    async fn open_log(
+        &self,
+        client: &kube::Client,
+        pod: &str,
+        logs: &LogRead,
+        container: &str,
+    ) -> Result<impl AsyncBufRead + use<>, Failure> {
+        let request = Request::new(&self.path)
+            .logs(pod, &logs.params(Some(container)))
+            .map_err(|e| Failure::Other(e.to_string()))?;
+        client.request_stream(request).await.map_err(Failure::from)
+    }
+}
+
+/// Which containers `kubectl logs` reads for `choice`: every container (init, regular, then
+/// ephemeral) for [`ALL_CONTAINERS`]; for an empty choice the one named by the
+/// `kubectl.kubernetes.io/default-container` annotation if the pod has it, else the first.
+fn log_containers(pod: &Value, choice: &str) -> Result<Vec<String>, String> {
+    let names = |key: &str| -> Vec<String> {
+        pod.pointer(&format!("/spec/{key}"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let pod_name = pod["metadata"]["name"].as_str().unwrap_or_default();
+    let regular = names("containers");
+    if choice == ALL_CONTAINERS {
+        let mut all = names("initContainers");
+        all.extend(regular);
+        all.extend(names("ephemeralContainers"));
+        if all.is_empty() {
+            return Err(format!("error: pod {pod_name} has no containers"));
+        }
+        return Ok(all);
+    }
+    let annotated = pod
+        .pointer("/metadata/annotations/kubectl.kubernetes.io~1default-container")
+        .and_then(Value::as_str)
+        .filter(|name| {
+            ["containers", "initContainers", "ephemeralContainers"]
+                .iter()
+                .any(|key| names(key).iter().any(|n| n == name))
+        })
+        .map(str::to_owned);
+    annotated
+        .or_else(|| regular.into_iter().next())
+        .map(|c| vec![c])
+        .ok_or_else(|| format!("error: pod {pod_name} has no containers"))
+}
+
+/// Passes each line of `reader` to `line` (prefixed when `prefix` is set), until the reader
+/// ends or `line` returns false. Bytes that are not UTF-8 are shown as U+FFFD, like the
+/// kubectl path. A prefixed last line without a newline gets one, so the next container's
+/// prefix starts a line.
+async fn each_line(
+    mut reader: impl AsyncBufRead + Unpin,
+    prefix: &Option<String>,
+    mut line: impl FnMut(String) -> bool,
+) -> Result<(), Failure> {
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw)
+            .await
+            .map_err(|e| Failure::Other(format!("error: {e}")))?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut text = String::from_utf8_lossy(&raw).into_owned();
+        if let Some(prefix) = prefix {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.insert_str(0, prefix);
+        }
+        if !line(text) {
+            return Ok(());
+        }
     }
 }
 

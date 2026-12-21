@@ -914,3 +914,367 @@ fn pods_tab_keeps_the_kubectl_filter_when_native_reads_are_off_or_unavailable() 
         assert_eq!(app.api_fallback_noted.contains("dev"), enabled);
     }
 }
+
+// ---- Pod logs (issue #9) ----
+
+/// Answers each request with (status, body chunks, keep the stream open afterwards). Bodies
+/// are sent chunked with a short pause between chunks, like a followed log.
+type Chunks = (u16, Vec<String>, bool);
+fn serve_chunks(answer: impl Fn(&str) -> Chunks + Send + Sync + 'static) -> (String, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Seen::default();
+    let (log, answer) = (seen.clone(), Arc::new(answer));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (log, answer) = (log.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut stream = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let line = line.trim().to_owned();
+                    lock(&log).push((line.clone(), String::new()));
+                    let (code, chunks, hang) = answer(&line);
+                    let head = format!(
+                        "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
+                    );
+                    if stream.write_all(head.as_bytes()).is_err() {
+                        return;
+                    }
+                    for chunk in chunks {
+                        let _ = write!(stream, "{:x}\r\n{chunk}\r\n", chunk.len());
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if hang {
+                        std::thread::sleep(Duration::from_secs(30));
+                        return;
+                    }
+                    let _ = write!(stream, "0\r\n\r\n");
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn logs_op(config: &str, container: &str, previous: bool, follow: bool) -> KubeOp {
+    KubeOp::Logs {
+        target: Target {
+            config: config.into(),
+            context: "dev".into(),
+            namespace: "web".into(),
+        },
+        pod: "api-1".into(),
+        container: container.into(),
+        previous,
+        follow,
+    }
+}
+
+fn log_pod(default: Option<&str>) -> Value {
+    let mut pod = json!({
+        "metadata": {"name": "api-1", "namespace": "web"},
+        "spec": {
+            "initContainers": [{"name": "init"}],
+            "containers": [{"name": "app"}, {"name": "sidecar"}],
+            "ephemeralContainers": [{"name": "debugger"}]
+        }
+    });
+    if let Some(name) = default {
+        pod["metadata"]["annotations"] = json!({"kubectl.kubernetes.io/default-container": name});
+    }
+    pod
+}
+
+/// The fake log server: the pod object, and per container a few lines.
+fn log_server(default: Option<&'static str>, hang: bool) -> (String, Seen) {
+    serve_chunks(move |line| {
+        let path = line.split_whitespace().nth(1).unwrap_or_default();
+        if path == "/api/v1/namespaces/web/pods/api-1" {
+            return (200, vec![log_pod(default).to_string()], false);
+        }
+        let container = path
+            .split(['?', '&'])
+            .find_map(|p| p.strip_prefix("container="))
+            .unwrap_or_default()
+            .to_owned();
+        let body = match container.as_str() {
+            "app" => vec!["a1\n".into(), "a2".into()],
+            other => vec![format!("{other} 1\n")],
+        };
+        (200, body, hang)
+    })
+}
+
+fn paths(seen: &Seen) -> Vec<String> {
+    lock(seen)
+        .iter()
+        .map(|(line, _)| {
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            // kube-core sends `log?&container=…`; compare without the empty pair.
+            path.replacen("?&", "?", 1)
+        })
+        .collect()
+}
+
+#[test]
+fn log_containers_follow_kubectl_choice() {
+    assert_eq!(
+        log_containers(&log_pod(None), ALL_CONTAINERS).unwrap(),
+        ["init", "app", "sidecar", "debugger"]
+    );
+    assert_eq!(log_containers(&log_pod(None), "").unwrap(), ["app"]);
+    assert_eq!(
+        log_containers(&log_pod(Some("sidecar")), "").unwrap(),
+        ["sidecar"]
+    );
+    // An annotation naming a container the pod lacks is ignored, as kubectl does.
+    assert_eq!(log_containers(&log_pod(Some("gone")), "").unwrap(), ["app"]);
+    let empty = json!({"metadata": {"name": "p"}, "spec": {}});
+    assert!(log_containers(&empty, "")
+        .unwrap_err()
+        .contains("no containers"));
+    assert!(log_containers(&empty, ALL_CONTAINERS).is_err());
+}
+
+#[test]
+fn one_shot_logs_match_kubectl_for_each_container_choice() {
+    let dir = Dir::new("logs");
+    let (url, seen) = log_server(Some("sidecar"), false);
+    let config = kubeconfig(&dir, &url, "    token: t");
+
+    // One named container: its raw text, with --tail and --previous as query parameters.
+    let op = logs_op(&config, "app", true, false);
+    assert_eq!(
+        prepare(&op).unwrap().request_line(),
+        "GET /api/v1/namespaces/web/pods/api-1/log?container=app&previous=true&tailLines=500"
+    );
+    assert_eq!(run(&op).unwrap(), "a1\na2");
+    assert_eq!(
+        paths(&seen),
+        ["/api/v1/namespaces/web/pods/api-1/log?container=app&previous=true&tailLines=500"]
+    );
+
+    // No container chosen: the pod's default container, read from its annotation.
+    lock(&seen).clear();
+    let op = logs_op(&config, "", false, false);
+    assert_eq!(run(&op).unwrap(), "sidecar 1\n");
+    assert_eq!(
+        paths(&seen),
+        [
+            "/api/v1/namespaces/web/pods/api-1",
+            "/api/v1/namespaces/web/pods/api-1/log?container=sidecar&tailLines=500"
+        ]
+    );
+
+    // All containers: one after another with kubectl's --prefix, a newline closing each.
+    lock(&seen).clear();
+    let op = logs_op(&config, ALL_CONTAINERS, false, false);
+    assert_eq!(
+        prepare(&op).unwrap().request_line(),
+        "GET /api/v1/namespaces/web/pods/api-1\n\
+         GET /api/v1/namespaces/web/pods/api-1/log?tailLines=500&container=<each container>"
+    );
+    assert_eq!(
+        run(&op).unwrap(),
+        "[pod/api-1/init] init 1\n[pod/api-1/app] a1\n[pod/api-1/app] a2\n\
+         [pod/api-1/sidecar] sidecar 1\n[pod/api-1/debugger] debugger 1\n"
+    );
+    assert_eq!(paths(&seen).len(), 5);
+}
+
+#[test]
+fn log_errors_use_kubectl_wording_and_odd_names_go_to_kubectl() {
+    let dir = Dir::new("logs-errors");
+    let (url, _) = serve_chunks(|_| {
+        let status = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+            "message": "previous terminated container \"app\" in pod \"api-1\" not found",
+            "reason": "BadRequest", "code": 400});
+        (400, vec![status.to_string()], false)
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    assert_eq!(
+        run(&logs_op(&config, "app", true, false)).unwrap_err(),
+        "Error from server (BadRequest): previous terminated container \"app\" in pod \"api-1\" not found"
+    );
+    let error = prepare(&logs_op(&config, "app", true, true))
+        .unwrap()
+        .follow(&AtomicBool::new(false), &AwsEnv::default(), &|_| true)
+        .unwrap_err();
+    assert!(
+        error.starts_with("Error from server (BadRequest)"),
+        "{error}"
+    );
+    assert!(prepare(&logs_op(&config, "Not_A_Label", false, false))
+        .err()
+        .unwrap()
+        .contains("container name"));
+    let mut all = logs_op(&config, "app", false, false);
+    if let KubeOp::Logs { target, .. } = &mut all {
+        target.namespace = ALL_NAMESPACES.into();
+    }
+    assert!(prepare(&all).is_err());
+}
+
+/// Follows `op` and returns every emitted line.
+fn follow_all(op: &KubeOp) -> Result<Vec<String>, String> {
+    let lines = Mutex::new(Vec::new());
+    prepare(op)?.follow(&AtomicBool::new(false), &AwsEnv::default(), &|line| {
+        lock(&lines).push(line);
+        true
+    })?;
+    Ok(lines.into_inner().unwrap())
+}
+
+#[test]
+fn followed_logs_stream_each_line_until_the_server_ends_them() {
+    let dir = Dir::new("follow");
+    let (url, seen) = log_server(None, false);
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let op = logs_op(&config, "app", false, true);
+    assert_eq!(
+        prepare(&op).unwrap().request_line(),
+        "GET /api/v1/namespaces/web/pods/api-1/log?container=app&follow=true&tailLines=500"
+    );
+    assert_eq!(follow_all(&op).unwrap(), ["a1\n", "a2"]);
+    assert_eq!(
+        paths(&seen),
+        ["/api/v1/namespaces/web/pods/api-1/log?container=app&follow=true&tailLines=500"]
+    );
+
+    // All containers are followed at once; each line keeps its prefix.
+    let mut lines = follow_all(&logs_op(&config, ALL_CONTAINERS, false, true)).unwrap();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "[pod/api-1/app] a1\n",
+            "[pod/api-1/app] a2\n",
+            "[pod/api-1/debugger] debugger 1\n",
+            "[pod/api-1/init] init 1\n",
+            "[pod/api-1/sidecar] sidecar 1\n",
+        ]
+    );
+}
+
+#[test]
+fn a_followed_log_stops_on_cancel_or_when_nobody_reads() {
+    let dir = Dir::new("follow-stop");
+    let (url, _) = log_server(None, true);
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let op = logs_op(&config, "sidecar", false, true);
+
+    // An open stream is not cut by the request timeout once it is streaming.
+    let mut prepared = prepare(&op).unwrap();
+    prepared.timeout = Duration::from_millis(200);
+    let flag = Arc::new(AtomicBool::new(false));
+    let setter = flag.clone();
+    let start = Instant::now();
+    let error = prepared
+        .follow(&flag, &AwsEnv::default(), &|line| {
+            assert_eq!(line, "sidecar 1\n");
+            let setter = setter.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                setter.store(true, Ordering::Relaxed);
+            });
+            true
+        })
+        .unwrap_err();
+    assert_eq!(error, "cancelled");
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(450) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+
+    // The reader went away: stop at once, without an error.
+    let start = Instant::now();
+    prepare(&op)
+        .unwrap()
+        .follow(&AtomicBool::new(false), &AwsEnv::default(), &|_| false)
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+fn logs_app(config: &str, follow: bool) -> crate::App {
+    let mut app = app_on(config);
+    app.selected = Some(json!({"metadata": {"name": "api-1", "namespace": "web"}}));
+    app.container = "app".into();
+    app.follow = follow;
+    app
+}
+
+#[test]
+fn the_app_follows_logs_through_the_api_and_logs_the_kubectl_command() {
+    let dir = Dir::new("app-follow");
+    let (url, _) = log_server(None, false);
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = logs_app(&config, true);
+    app.fetch_logs();
+    assert!(app.log_stream.is_some());
+    let record = app.jobs.history()[0].clone();
+    assert_eq!(
+        record.display(),
+        format!("kubectl --kubeconfig {config} --context dev -n web logs api-1 --tail=500 -c app --follow")
+    );
+    assert_eq!(
+        record.api.as_deref(),
+        Some("GET /api/v1/namespaces/web/pods/api-1/log?container=app&follow=true&tailLines=500")
+    );
+    let start = Instant::now();
+    while !app.log_stream_ended && start.elapsed() < Duration::from_secs(5) {
+        app.pump_streams();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.log_stream_ended);
+    assert_eq!(app.logs, "a1\na2");
+    app.poll();
+    assert_eq!(app.jobs.history()[0].status, crate::jobs::CommandStatus::Ok);
+}
+
+#[test]
+fn the_app_reads_one_shot_logs_through_the_api() {
+    let dir = Dir::new("app-logs");
+    let (url, _) = log_server(None, false);
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = logs_app(&config, false);
+    app.fetch_logs();
+    let record = app.jobs.history()[0].clone();
+    assert_eq!(
+        record.display(),
+        format!("kubectl --kubeconfig {config} --context dev -n web logs api-1 --tail=500 -c app")
+    );
+    assert!(record.api.is_some());
+    let start = Instant::now();
+    while app.logs.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        app.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.logs, "a1\na2");
+}
+
+#[test]
+fn logs_stay_on_kubectl_when_api_reads_are_off() {
+    let dir = Dir::new("app-logs-off");
+    let config = kubeconfig(&dir, "http://127.0.0.1:9", "    token: t");
+    let mut app = logs_app(&config, false);
+    app.settings.api_reads = false;
+    app.fetch_logs();
+    app.jobs.cancel(|_| true);
+    let record = &app.jobs.history()[0];
+    assert!(record.api.is_none());
+    assert!(record.display().ends_with("logs api-1 --tail=500 -c app"));
+}

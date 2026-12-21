@@ -260,7 +260,7 @@ shows `via: Kubectl` and the toast says why once per context.
    numbers `kubectl top` prints (CPU %, memory %). `metrics::Usage` takes structured values; the
    text parsers stay for the kubectl path. "Metrics API not available" keeps today's in-chart
    message.
-4. **Logs.** One-shot and follow via `log_stream`, a `KubeOp::Logs` record for follow too.
+4. **Logs.** (Done in #9.) One-shot and follow via `log_stream`, a `KubeOp::Logs` record for follow too.
    `--all-containers --prefix` becomes one stream per container with Pesto adding the
    `[pod/<pod>/<container>]` prefix kubectl prints. Buffer cap and truncation stay in the viewer.
 5. **Watch.** For the current page: list, then watch from its `resourceVersion` with bookmarks,

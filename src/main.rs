@@ -774,33 +774,37 @@ impl App {
     /// and the first time for each context the user is told why.
     fn launch_op(&mut self, kind: JobKind, op: KubeOp) {
         let args = op.kubectl_args();
-        if self.settings.api_reads {
-            match kube_native::prepare(&op) {
-                Ok(prepared) => {
-                    let aws = self.aws_env("kubectl", &args);
-                    let request = prepared.request_line();
-                    self.jobs
-                        .start_api(&self.ctx, kind, ("kubectl", args), request, move |flag| {
-                            prepared.run(flag, &aws)
-                        });
-                    return;
-                }
-                Err(reason) => {
-                    if matches!(
-                        op,
-                        KubeOp::List { .. } | KubeOp::Get { .. } | KubeOp::Top { .. }
-                    ) && self
-                        .api_fallback_noted
-                        .insert(self.settings.context.clone())
-                    {
-                        self.say(format!(
-                            "Reading this cluster with kubectl instead of the API: {reason}."
-                        ));
-                    }
-                }
-            }
+        if let Some(prepared) = self.native(&op) {
+            let aws = self.aws_env("kubectl", &args);
+            let request = prepared.request_line();
+            self.jobs
+                .start_api(&self.ctx, kind, ("kubectl", args), request, move |flag| {
+                    prepared.run(flag, &aws)
+                });
+            return;
         }
         self.launch(kind, "kubectl", args, None);
+    }
+    /// The API read for `op` when API reads are on and the context allows it. When it does
+    /// not, kubectl answers, and the first time for each context the user is told why.
+    fn native(&mut self, op: &KubeOp) -> Option<kube_native::Prepared> {
+        if !self.settings.api_reads {
+            return None;
+        }
+        match kube_native::prepare(op) {
+            Ok(prepared) => Some(prepared),
+            Err(reason) => {
+                if self
+                    .api_fallback_noted
+                    .insert(self.settings.context.clone())
+                {
+                    self.say(format!(
+                        "Reading this cluster with kubectl instead of the API: {reason}."
+                    ));
+                }
+                None
+            }
+        }
     }
     /// The current context in the toolbar's namespace.
     fn target(&self) -> Target {
@@ -1536,6 +1540,18 @@ impl App {
         if follow {
             let a = op.kubectl_args();
             let aws = self.aws_env("kubectl", &a);
+            if let Some(prepared) = self.native(&op) {
+                let request = prepared.request_line();
+                let mut stream = Stream::task(&self.ctx, move |cancel, emit| {
+                    prepared.follow(cancel, &aws, emit)
+                });
+                stream.track(
+                    self.jobs
+                        .track_api(JobKind::LogFollow, ("kubectl", a), request),
+                );
+                self.log_stream = Some(stream);
+                return;
+            }
             match Stream::start("kubectl", a.clone(), &self.ctx, false, &aws) {
                 Ok(mut stream) => {
                     stream.track(self.jobs.track(JobKind::LogFollow, "kubectl", a));
