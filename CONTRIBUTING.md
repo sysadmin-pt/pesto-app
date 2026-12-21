@@ -10,7 +10,7 @@ Thanks for taking a look. Bug reports, fixes and small focused improvements are 
 
 ## Building
 
-You need Rust (stable) on an Apple Silicon Mac. Then, from the repository root:
+You need Rust (stable) on a Mac. Then, from the repository root:
 
 ```
 cargo run
@@ -19,6 +19,22 @@ cargo run
 The terminal library (libghostty-vt) ships prebuilt in `vendor/native`, so no Zig toolchain or
 network access is needed for a normal build. `scripts/rebuild-ghostty.sh` regenerates it; see
 [vendor/README.md](vendor/README.md).
+
+Releases are universal (Apple Silicon and Intel). To build the same binary locally, add the
+other target with `rustup target add x86_64-apple-darwin` (or `aarch64-apple-darwin` on an
+Intel Mac) and run:
+
+```
+cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
+mkdir -p target/universal
+lipo -create -output target/universal/pesto \
+  target/aarch64-apple-darwin/release/pesto target/x86_64-apple-darwin/release/pesto
+BINARY="$PWD/target/universal/pesto" scripts/package-dmg.sh 0.0.0-local
+```
+
+The Rust you use must come from rustup: a Homebrew `rust` only has the standard library for
+its own architecture.
 
 ## Before you open a pull request
 

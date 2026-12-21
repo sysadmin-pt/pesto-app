@@ -25,7 +25,7 @@ Pesto reads the clusters you already have in your kubeconfig and puts them in on
 
 ## Install
 
-Pesto is an early release for Macs with Apple Silicon.
+Pesto is an early release for Macs with Apple Silicon or Intel processors: one download runs on both.
 
 With [Homebrew](https://brew.sh):
 

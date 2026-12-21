@@ -17,6 +17,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format
         run: cargo fmt --check
@@ -24,5 +25,15 @@ jobs:
         run: cargo clippy --all-targets --no-deps -- -D warnings
       - name: Test
         run: cargo test --locked
+      # Releases are universal. Building and testing the Intel slice here (under Rosetta, when the
+      # runner has it) catches a missing or broken x86_64 Ghostty archive before a release does.
+      - name: Test the Intel build
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            cargo test --locked --target x86_64-apple-darwin
+          else
+            echo "::warning::Rosetta is not available on this runner; building the Intel slice without running it."
+            cargo test --locked --target x86_64-apple-darwin --no-run
+          fi
       - name: Release verification refuses ad-hoc DMGs
         run: scripts/test-release-verify.sh

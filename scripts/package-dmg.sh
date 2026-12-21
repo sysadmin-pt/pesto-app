@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build a signed Apple Silicon DMG from an existing release binary.
+# Build a signed DMG from an existing release binary. The file name says which Macs it runs on:
+# Pesto-VERSION-universal.dmg for a binary with both arm64 and x86_64 (made with lipo), else
+# Pesto-VERSION-arm64.dmg or Pesto-VERSION-x86_64.dmg.
 # Usage: scripts/package-dmg.sh VERSION [OUTPUT_DIR]
 # BINARY=/path/to/pesto can override target/release/pesto.
 #
@@ -33,6 +35,12 @@ if [ ! -f "$binary" ]; then
   echo "Missing release binary: $binary (run cargo build --release first)" >&2
   exit 1
 fi
+case "$(lipo -archs "$binary")" in
+  *arm64*x86_64*|*x86_64*arm64*) arch_label=universal; macs="Apple Silicon and Intel Macs" ;;
+  arm64) arch_label=arm64; macs="Apple Silicon Macs" ;;
+  x86_64) arch_label=x86_64; macs="Intel Macs" ;;
+  *) echo "Unexpected architectures in $binary: $(lipo -archs "$binary")" >&2; exit 1 ;;
+esac
 if [ ! -f "$app_dir/assets/icon.png" ]; then
   echo "Missing icon: $app_dir/assets/icon.png" >&2
   exit 1
@@ -86,8 +94,8 @@ fi
 codesign --verify --strict "$bundle"
 
 ln -s /Applications "$staging/Applications"
-cat > "$staging/READ ME.txt" <<'NOTES'
-Pesto — Apple Silicon Mac
+cat > "$staging/READ ME.txt" <<NOTES
+Pesto — for $macs
 
 Drag Pesto.app into Applications, then open it from Applications.
 This is an independent MIT-licensed Kubernetes workspace.
@@ -112,7 +120,7 @@ NOTES
 
 rm -rf "$out_dir/Pesto.app"
 ditto "$bundle" "$out_dir/Pesto.app"
-output="$out_dir/Pesto-$version-arm64.dmg"
+output="$out_dir/Pesto-$version-$arch_label.dmg"
 hdiutil create -volname "Pesto" -fs HFS+ -srcfolder "$staging" -format UDZO -ov "$output" >/dev/null
 hdiutil verify "$output" >/dev/null
 if [ -n "$sign_identity" ]; then

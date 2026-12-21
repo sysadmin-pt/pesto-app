@@ -50,6 +50,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Validate tag and package version
         run: |
@@ -64,6 +65,7 @@ jobs:
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "DMG=dist/Pesto-$VERSION-universal.dmg" >> "$GITHUB_ENV"
           case "$VERSION" in
             *-*) echo "PRERELEASE=true" >> "$GITHUB_ENV" ;;
             *)   echo "PRERELEASE=false" >> "$GITHUB_ENV" ;;
@@ -72,8 +74,29 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      # One binary for Apple Silicon and Intel: both slices are built, then merged with lipo.
       - name: Build
-        run: cargo build --locked --release
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release --target "$target"
+          done
+          mkdir -p target/universal
+          lipo -create -output target/universal/pesto \
+            target/aarch64-apple-darwin/release/pesto target/x86_64-apple-darwin/release/pesto
+          archs=$(lipo -archs target/universal/pesto)
+          [ "$(tr ' ' '\n' <<< "$archs" | sort | xargs)" = "arm64 x86_64" ] \
+            || { echo "::error::Expected arm64 and x86_64 in the binary, got: $archs"; exit 1; }
+          echo "Universal binary: $archs"
+
+      # Runners are Apple Silicon; run the Intel tests under Rosetta when the runner has it.
+      - name: Test the Intel build
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            cargo test --locked --target x86_64-apple-darwin
+          else
+            echo "::warning::Rosetta is not available on this runner; the Intel slice was built but not tested."
+          fi
 
       - name: Set up Developer ID signing
         env:
@@ -128,7 +151,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Package DMG
-        run: scripts/package-dmg.sh "$VERSION" "$PWD/dist"
+        run: |
+          set -euo pipefail
+          # The script prints the DMG's path last.
+          made=$(BINARY="$PWD/target/universal/pesto" scripts/package-dmg.sh "$VERSION" "$PWD/dist" | tail -n 1)
+          [ "$made" = "$PWD/$DMG" ] || { echo "::error::Expected $DMG, the packaging script made $made"; exit 1; }
 
       # The release is only called notarized when the finished DMG proves it. Manual runs build
       # an older tag's packaging script, which may sign ad hoc even when the secrets are set,
@@ -138,7 +165,6 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          DMG="dist/Pesto-$VERSION-arm64.dmg"
           if [ "$SIGNING" != "true" ]; then
             echo "Signing not configured: publishing as ad-hoc signed, not notarized."
             echo "NOTARIZED=false" >> "$GITHUB_ENV"
@@ -158,6 +184,9 @@ jobs:
           codesign --verify --strict --deep "$app" || fail "Pesto.app's signature does not verify."
           [ "$(team_of "$app")" = "$APPLE_TEAM_ID" ] || fail "Pesto.app is not signed by team $APPLE_TEAM_ID."
           codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime' || fail "Pesto.app lacks the hardened runtime."
+          archs=$(lipo -archs "$app/Contents/MacOS/pesto")
+          [ "$(tr ' ' '\n' <<< "$archs" | sort | xargs)" = "arm64 x86_64" ] \
+            || fail "Pesto.app is not universal (arm64 and x86_64): $archs"
 
           # Runners may have Gatekeeper assessments turned off; only rely on spctl when they are on.
           if spctl --status 2>/dev/null | grep -q 'enabled'; then
@@ -178,18 +207,17 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Pesto-${{ env.VERSION }}-arm64
+          name: Pesto-${{ env.VERSION }}-universal
           path: |
-            dist/Pesto-${{ env.VERSION }}-arm64.dmg
-            dist/Pesto-${{ env.VERSION }}-arm64.dmg.sha256
+            ${{ env.DMG }}
+            ${{ env.DMG }}.sha256
           if-no-files-found: error
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          DMG="dist/Pesto-$VERSION-arm64.dmg"
-          SHA="dist/Pesto-$VERSION-arm64.dmg.sha256"
+          SHA="$DMG.sha256"
           CHECKSUM=$(awk '{print $1}' "$SHA")
           if [ "$NOTARIZED" = "true" ]; then
             GATEKEEPER_NOTE="Signed with a Developer ID and notarized by Apple."
@@ -200,7 +228,7 @@ jobs:
           \`sudo xattr -rd com.apple.quarantine /Applications/Pesto.app\`"
           fi
           cat > /tmp/release-notes.md <<EOF
-          Pesto $VERSION — Apple Silicon macOS.
+          Pesto $VERSION for macOS: one download for Apple Silicon and Intel Macs.
 
           Independent MIT-licensed Kubernetes desktop workspace in Rust and egui.
           It uses your installed kubectl and Helm, your kubeconfig and your RBAC.
@@ -210,7 +238,7 @@ jobs:
 
           $GATEKEEPER_NOTE
 
-          Requires macOS 11+ on Apple Silicon. kubectl and Helm are not bundled;
+          Requires macOS 11+ on Apple Silicon or Intel. kubectl and Helm are not bundled;
           Pesto can download them. Amazon EKS needs no AWS CLI or Granted.
 
           SHA-256: \`$CHECKSUM\`
@@ -219,7 +247,7 @@ jobs:
           RELEASE_ARGS=(
             "$TAG" "$DMG" "$SHA"
             --verify-tag
-            --title "Pesto $VERSION — Apple Silicon"
+            --title "Pesto $VERSION"
             --notes-file /tmp/release-notes.md
           )
           if [ "$DRAFT" = "true" ]; then
@@ -233,11 +261,11 @@ jobs:
             gh release upload "$TAG" "$DMG" "$SHA" --clobber
             if [ "$DRAFT" = "true" ]; then
               gh release edit "$TAG" \
-                --title "Pesto $VERSION — Apple Silicon" \
+                --title "Pesto $VERSION" \
                 --notes-file /tmp/release-notes.md
             else
               gh release edit "$TAG" \
-                --title "Pesto $VERSION — Apple Silicon" \
+                --title "Pesto $VERSION" \
                 --notes-file /tmp/release-notes.md \
                 --draft=false
             fi
@@ -263,7 +291,7 @@ jobs:
             echo "::error::HOMEBREW_TAP_DEPLOY_KEY is not set: the Homebrew cask was not updated."
             exit 1
           fi
-          CHECKSUM=$(awk '{print $1}' "dist/Pesto-$VERSION-arm64.dmg.sha256")
+          CHECKSUM=$(awk '{print $1}' "$DMG.sha256")
 
           ssh_dir=$(mktemp -d "$RUNNER_TEMP/tap-ssh.XXXXXX")
           trap 'rm -rf "$ssh_dir"' EXIT
@@ -274,12 +302,17 @@ jobs:
           tap="$ssh_dir/tap"
           git clone --depth 1 git@github.com:sysadmin-pt/homebrew-tap.git "$tap"
           cask="$tap/Casks/pesto.rb"
+          # Releases are universal: point the cask at the universal DMG and drop the old
+          # Apple Silicon-only requirement (both are no-ops once the cask has them).
           sed -i '' -E \
             -e "s/^  version \"[^\"]*\"$/  version \"$VERSION\"/" \
             -e "s/^  sha256 \"[^\"]*\"$/  sha256 \"$CHECKSUM\"/" \
+            -e 's/-arm64\.dmg"$/-universal.dmg"/' \
+            -e '/^  depends_on arch: :arm64$/d' \
             "$cask"
           grep -qx "  version \"$VERSION\"" "$cask" && grep -qx "  sha256 \"$CHECKSUM\"" "$cask" \
-            || { echo "::error::Could not set version and sha256 in Casks/pesto.rb."; exit 1; }
+            && grep -q 'Pesto-#{version}-universal\.dmg"$' "$cask" \
+            || { echo "::error::Could not set version, sha256 and the universal URL in Casks/pesto.rb."; exit 1; }
           if git -C "$tap" diff --quiet; then
             echo "The cask is already at $VERSION."
             exit 0
