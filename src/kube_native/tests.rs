@@ -572,7 +572,10 @@ fn unsupported_setups_fall_back_to_kubectl() {
             .unwrap_or_default()
     };
     assert!(reason("    auth-provider:\n      name: oidc").contains("auth-provider"));
-    assert!(reason("    token: t\n    as: admin").contains("impersonates"));
+    assert!(reason("    token: t\n    as-groups: [dev]").contains("impersonates"));
+    assert!(reason("    token: t\n    as-uid: \"42\"").contains("impersonates"));
+    // A full impersonation is read natively; kube sends the same headers as kubectl.
+    assert!(reason("    token: t\n    as: admin\n    as-groups: [dev]").is_empty());
     let always = "    exec:\n      command: x\n      interactiveMode: Always";
     assert!(reason(always).contains("terminal"));
     let config = kubeconfig(&dir, "http://127.0.0.1:9", "    token: t");
@@ -913,4 +916,114 @@ fn pods_tab_keeps_the_kubectl_filter_when_native_reads_are_off_or_unavailable() 
         assert_eq!(record.args, expected);
         assert_eq!(app.api_fallback_noted.contains("dev"), enabled);
     }
+}
+
+/// A proxy that records the first bytes a client sends, then refuses: enough to show which
+/// proxy a read went through without any TLS.
+fn fake_proxy(answer: &'static [u8]) -> (String, Arc<Mutex<Vec<u8>>>) {
+    use std::io::Read;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buffer = [0u8; 512];
+            let n = stream.read(&mut buffer).unwrap_or(0);
+            lock(&log).extend_from_slice(&buffer[..n]);
+            let _ = stream.write_all(answer);
+        }
+    });
+    (address, seen)
+}
+
+#[test]
+fn kubeconfig_proxy_url_carries_the_read() {
+    let dir = Dir::new("proxy-url");
+    // An http proxy is asked to CONNECT to the API server, like kubectl does for https.
+    let (address, seen) = fake_proxy(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n");
+    let config = dir.file(
+        "config",
+        &format!(
+            "apiVersion: v1\nkind: Config\ncurrent-context: dev\n\
+             clusters:\n- name: dev\n  cluster:\n    server: https://127.0.0.1:9\n    proxy-url: http://{address}\n\
+             contexts:\n- name: dev\n  context:\n    cluster: dev\n    user: dev\n\
+             users:\n- name: dev\n  user:\n    token: t\n"
+        ),
+    );
+    let op = list(&config, "web", "pods");
+    let prepared = prepare(&op).expect("proxy-url is read natively");
+    let Err(error) = prepared.run(&AtomicBool::new(false), &AwsEnv::default()) else {
+        panic!("the proxy refuses");
+    };
+    assert!(
+        error.starts_with("Unable to connect to the server"),
+        "{error}"
+    );
+    assert!(!error.contains(&address), "{error}");
+    let first = String::from_utf8_lossy(&lock(&seen)).into_owned();
+    assert!(first.starts_with("CONNECT 127.0.0.1:9 HTTP/1.1"), "{first}");
+
+    // A SOCKS5 proxy gets the SOCKS greeting.
+    let (socks, seen) = fake_proxy(&[5, 0xff]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let config = dir.file(
+        "config",
+        &text.replace(&format!("http://{address}"), &format!("socks5://{socks}")),
+    );
+    assert!(run(&list(&config, "web", "pods")).is_err());
+    assert_eq!(lock(&seen).first(), Some(&5));
+
+    // A scheme the client cannot use goes to kubectl.
+    let config = dir.file(
+        "config",
+        &std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(&format!("socks5://{socks}"), "socks4://p:1080"),
+    );
+    assert!(prepare(&list(&config, "web", "pods"))
+        .err()
+        .unwrap()
+        .contains("proxy-url"));
+}
+
+#[test]
+fn impersonation_headers_reach_the_server() {
+    use std::io::Read;
+    let dir = Dir::new("impersonate");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let headers = Arc::new(Mutex::new(String::new()));
+    let log = headers.clone();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..n]);
+        }
+        *lock(&log) = String::from_utf8_lossy(&request).to_lowercase();
+        let body = pod_list(&["web-1"], "");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let config = kubeconfig(
+        &dir,
+        &url,
+        "    token: t\n    as: jane\n    as-groups: [devs, ops]",
+    );
+    let text = run(&list(&config, "web", "pods")).unwrap();
+    assert!(text.contains("web-1"));
+    let headers = lock(&headers).clone();
+    assert!(headers.contains("impersonate-user: jane"), "{headers}");
+    assert!(headers.contains("impersonate-group: devs"), "{headers}");
+    assert!(headers.contains("impersonate-group: ops"), "{headers}");
+    assert!(headers.contains("authorization: bearer t"), "{headers}");
 }
