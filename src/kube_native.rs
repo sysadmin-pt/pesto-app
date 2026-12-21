@@ -94,6 +94,7 @@ const RESOURCES: &[(&str, &str, &str, bool)] = &[
     ),
 ];
 
+mod proxy;
 mod yaml;
 
 const METRICS: &str = "/apis/metrics.k8s.io/v1beta1";
@@ -104,6 +105,8 @@ pub struct Prepared {
     context: String,
     /// Exec plugin of the context's user, run by Pesto before the request.
     exec: Option<ExecConfig>,
+    /// Proxy chosen the way kubectl chooses it ([`proxy::resolve`]); `None` connects directly.
+    proxy: Option<String>,
     /// Identifies the plugin, its inputs and the cached client’s retry policy.
     cache_key: String,
     path: String,
@@ -181,12 +184,6 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
             )
         }
     };
-    if std::env::vars().any(|(k, v)| {
-        ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].contains(&k.to_uppercase().as_str())
-            && !v.is_empty()
-    }) {
-        return Err("a proxy is set in the environment".into());
-    }
     let kubeconfig = load(&target.config)?;
     let context = if target.context.is_empty() {
         kubeconfig
@@ -209,9 +206,12 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
         .find(|c| c.name == named.cluster)
         .and_then(|c| c.cluster.as_ref())
         .ok_or_else(|| format!("cluster {} is not in the kubeconfig", named.cluster))?;
-    if cluster.proxy_url.is_some() {
-        return Err("the cluster uses proxy-url".into());
-    }
+    let env = |name: &str| std::env::var(name).ok();
+    let proxy = proxy::resolve(
+        cluster.server.as_deref().unwrap_or_default(),
+        cluster.proxy_url.as_deref(),
+        env,
+    )?;
     let user = named.user.as_deref().and_then(|name| {
         kubeconfig
             .auth_infos
@@ -224,9 +224,17 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
         if user.auth_provider.is_some() {
             return Err("the user uses an auth-provider plugin".into());
         }
-        if user.impersonate.is_some() || user.impersonate_groups.is_some() {
-            return Err("the user impersonates another user".into());
+        // kube sends the same Impersonate-* headers as kubectl. kubectl refuses groups, uid
+        // or extras without a user to impersonate, so those keep kubectl's own error.
+        let partial = user.impersonate_groups.is_some()
+            || user.impersonate_uid.is_some()
+            || user.impersonate_user_extra.is_some();
+        if partial && user.impersonate.is_none() {
+            return Err("the user impersonates groups without a user".into());
         }
+    }
+    if proxy::kube_reads_proxy_env(cluster.proxy_url.as_deref(), env) {
+        check_proxy_env(&kubeconfig, &context)?;
     }
     if exec
         .as_ref()
@@ -272,7 +280,12 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
     };
     Ok(Prepared {
         params,
-        cache_key: format!("{}\u{0}{context}\u{0}{exec:?}\u{0}{metrics}", target.config),
+        cache_key: format!(
+            "{}\u{0}{context}\u{0}{exec:?}\u{0}{metrics}\u{0}{proxy:?}\u{0}{:?}",
+            target.config,
+            user.map(|u| (&u.impersonate, &u.impersonate_uid, &u.impersonate_groups))
+        ),
+        proxy,
         kubeconfig,
         context,
         exec,
@@ -282,6 +295,29 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
         api_version,
         timeout: REQUEST_TIMEOUT,
     })
+}
+
+/// kube reads `NO_PROXY` itself while building a client whenever it sees a proxy, and rejects
+/// values Go accepts (an empty entry such as `a,,b`). Pesto sets the proxy it chose afterwards,
+/// so only a value kube cannot read matters: those contexts keep using kubectl.
+fn check_proxy_env(kubeconfig: &Kubeconfig, context: &str) -> Result<(), String> {
+    let options = KubeConfigOptions {
+        context: Some(context.to_owned()),
+        ..Default::default()
+    };
+    match runtime()?.block_on(kube::Config::from_custom_kubeconfig(
+        kubeconfig.clone(),
+        &options,
+    )) {
+        Err(kube::config::KubeconfigError::ParseNoProxy(_)) => {
+            Err("NO_PROXY has an entry the API client cannot read".into())
+        }
+        Err(kube::config::KubeconfigError::ParseProxyUrl(_)) => {
+            Err("the proxy URL cannot be read by the API client".into())
+        }
+        // Anything else is reported by the read itself, as without a proxy.
+        _ => Ok(()),
+    }
 }
 
 /// The merged kubeconfig, read the way kubectl reads it. A list of files in the setting is
@@ -406,6 +442,14 @@ impl Prepared {
         let mut config = rt
             .block_on(kube::Config::from_custom_kubeconfig(kubeconfig, &options))
             .map_err(|e| format!("Unable to connect to the server: {e}"))?;
+        // kube chose a proxy from the environment its own way; use kubectl's choice. The URL
+        // may hold proxy credentials, so it never reaches an error message.
+        config.proxy_url = match &self.proxy {
+            Some(proxy) => Some(proxy.parse().map_err(|_| {
+                "Unable to connect to the server: the proxy URL is not valid".to_owned()
+            })?),
+            None => None,
+        };
         // Retrying a missing Metrics Server (503) can exhaust the deadline
         // and hide the actionable error. Keep normal retries for resource lists.
         if self.path.starts_with(METRICS) {

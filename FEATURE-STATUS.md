@@ -20,8 +20,11 @@ a live-cluster certification or a promise of future features.
   Kubernetes API** on in Connection settings, resource pages, object YAML, the namespace list and the
   Pods tab are read from the API server instead of `kubectl get`. Command history still shows the
   equivalent kubectl command, marked API. Exec credential plugins (such as `aws eks get-token`) are
-  run by Pesto with its usual timeout and cancel. Contexts that use an auth-provider, impersonation,
-  a proxy or an interactive plugin keep using kubectl. Overview charts read node and pod usage from
+  run by Pesto with its usual timeout and cancel. Impersonation (`as`, `as-groups`) and proxies are
+  read natively: a kubeconfig `proxy-url`, or `HTTPS_PROXY`/`NO_PROXY` from the environment, chosen
+  the way kubectl chooses them (loopback servers are never proxied from the environment). Contexts
+  that use an auth-provider or an interactive plugin, a `socks5h` proxy, or a plain-http server
+  behind a proxy keep using kubectl, with a one-time notice per context. Overview charts read node and pod usage from
   `metrics.k8s.io` and calculate percentages from node allocatable resources. Logs, shells and
   changes still run through kubectl.
 

@@ -243,8 +243,9 @@ universal builds.
 Every phase ships on its own, keeps the kubectl path in the code, and is chosen per operation by
 `KubeOp` plus one setting (Settings → "Cluster calls: kubectl / API", default per decision D2).
 The native path falls back to kubectl only when it **cannot set up** the call: an unsupported
-kubeconfig feature (legacy `auth-provider`, `proxy-url` or `HTTPS_PROXY` without the `http-proxy`
-feature, plugin `interactiveMode: Always`, unreadable file). It does not fall back on API errors,
+kubeconfig feature (legacy `auth-provider`, plugin `interactiveMode: Always`, a proxy scheme kube
+cannot tunnel such as `socks5h`, a plain-http server behind a proxy, a `NO_PROXY` value kube
+cannot parse, unreadable file). It does not fall back on API errors,
 because that would run reads twice and hide the real error. A fallback is visible: the record
 shows `via: Kubectl` and the toast says why once per context.
 
@@ -340,8 +341,12 @@ Acceptance tests (`cargo test --locked`; CI fmt and clippy clean):
   protocol, not the plugins.
 - TLS differences between rustls and kubectl's Go stack on real API servers (SAN-less certs,
   IP-address servers, `tls-server-name`, intermediate CAs in kubeconfig).
-- Proxies: corporate `HTTPS_PROXY`/`NO_PROXY` and kubeconfig `proxy-url`. Without the
-  `http-proxy` feature these must fall back.
+- Proxies: corporate `HTTPS_PROXY`/`NO_PROXY` and kubeconfig `proxy-url`. Since issue #15 kube
+  is built with `http-proxy` and `socks5`, and `kube_native/proxy.rs` picks the proxy the way Go's
+  `ProxyFromEnvironment` and client-go do (proxy-url wins and ignores `NO_PROXY`; `HTTPS_PROXY` for
+  https servers; loopback never proxied; Go's `NO_PROXY` matching), then sets it on the config,
+  overriding kube's own choice. Unit tests cover the decision and that reads reach an http or
+  SOCKS5 proxy; a real corporate proxy (CONNECT with auth, TLS inspection) is untested.
 - Watch behaviour on large clusters: event volume, 410 relists, the API server closing watches
   after its timeout, and repaint cost in egui.
 - Error message parity on real failures (RBAC, webhooks, throttling) beyond the mapped cases.
