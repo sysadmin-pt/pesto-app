@@ -23,11 +23,11 @@ printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
   > "$work/stage/Pesto.app/Contents/Info.plist"
 codesign --force --sign - "$work/stage/Pesto.app" >/dev/null 2>&1
 hdiutil create -quiet -volname Pesto -fs HFS+ -srcfolder "$work/stage" -format UDZO \
-  "$work/dist/Pesto-$VERSION-arm64.dmg"
+  "$work/dist/Pesto-$VERSION-universal.dmg"
 
 run_step() {  # SIGNING value -> exit status; GITHUB_ENV left in $work/env
   : > "$work/env"
-  ( cd "$work" && SIGNING=$1 VERSION=$VERSION APPLE_TEAM_ID=TEAMID1234 GITHUB_ENV="$work/env" \
+  ( cd "$work" && SIGNING=$1 VERSION=$VERSION DMG="dist/Pesto-$VERSION-universal.dmg" APPLE_TEAM_ID=TEAMID1234 GITHUB_ENV="$work/env" \
       bash -e "$work/verify.sh" ) >"$work/out" 2>&1
 }
 
