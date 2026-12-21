@@ -22,8 +22,12 @@ a live-cluster certification or a promise of future features.
   equivalent kubectl command, marked API. Exec credential plugins (such as `aws eks get-token`) are
   run by Pesto with its usual timeout and cancel. Contexts that use an auth-provider, impersonation,
   a proxy or an interactive plugin keep using kubectl. Overview charts read node and pod usage from
-  `metrics.k8s.io` and calculate percentages from node allocatable resources. Logs, shells and
-  changes still run through kubectl.
+  `metrics.k8s.io` and calculate percentages from node allocatable resources. With **Auto** on, the
+  current resource page is listed once and then watched (`resourceVersion`, bookmarks, a new list
+  after 410 Gone, back-off on errors), so rows change as the cluster does instead of every 10 s; the
+  history shows one running `kubectl get … -o json --watch` entry until the page, namespace or
+  cluster changes. A list whose watch the server refuses goes back to the 10 s refresh. Logs, shells
+  and changes still run through kubectl.
 
 ## Amazon EKS
 Pesto discovers EKS clusters in every region of an AWS account with its own signed AWS requests

@@ -94,7 +94,9 @@ const RESOURCES: &[(&str, &str, &str, bool)] = &[
     ),
 ];
 
+mod watch;
 mod yaml;
+pub use watch::{Update, Watch};
 
 const METRICS: &str = "/apis/metrics.k8s.io/v1beta1";
 
@@ -479,7 +481,18 @@ async fn pages(
     path: &str,
     params: &ListParams,
 ) -> Result<Vec<Value>, Failure> {
+    Ok(pages_at(client, path, params).await?.0)
+}
+
+/// Every page of a list, and the list's `resourceVersion` (from the last page), which a
+/// watch starts from.
+async fn pages_at(
+    client: &kube::Client,
+    path: &str,
+    params: &ListParams,
+) -> Result<(Vec<Value>, String), Failure> {
     let mut items = Vec::new();
+    let mut version = String::new();
     let mut params = params.clone().limit(PAGE_SIZE);
     loop {
         let request = Request::new(path)
@@ -498,6 +511,12 @@ async fn pages(
         if let Some(list) = page["items"].as_array_mut() {
             items.append(list);
         }
+        if let Some(v) = page
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str)
+        {
+            version = v.to_owned();
+        }
         match page.pointer("/metadata/continue").and_then(Value::as_str) {
             Some(token) if !token.is_empty() => {
                 params = params.continue_token(token);
@@ -505,7 +524,7 @@ async fn pages(
             _ => break,
         }
     }
-    Ok(items)
+    Ok((items, version))
 }
 
 /// `kubectl get -o json` sets `kind` and `apiVersion` on every item; the API leaves them

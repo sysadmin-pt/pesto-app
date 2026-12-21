@@ -341,6 +341,15 @@ impl Pending {
     }
 }
 
+/// A page followed through a watch, with its Running history entry.
+struct PageWatch {
+    op: KubeOp,
+    watch: kube_native::Watch,
+    record: jobs::LiveRecord,
+    /// False after an error until rows arrive again; a refresh then starts a new watch.
+    healthy: bool,
+}
+
 struct Forward {
     name: String,
     /// Context the forward was created against; shown so it is not mistaken for the current one.
@@ -429,6 +438,10 @@ struct App {
     settings_tab: dialogs::SettingsTab,
     /// Contexts already told why their reads go through kubectl despite API reads being on.
     api_fallback_noted: std::collections::HashSet<String>,
+    /// The current page followed through a Kubernetes API watch (issue #14).
+    watch: Option<PageWatch>,
+    /// Lists whose server refused a watch; they are polled instead until the cluster changes.
+    watch_refused: Vec<KubeOp>,
     mark: Option<egui::TextureHandle>,
     history_open: bool,
     /// Command history order: newest first when true, oldest first otherwise.
@@ -540,6 +553,8 @@ impl Default for App {
             settings_open: false,
             settings_tab: Default::default(),
             api_fallback_noted: Default::default(),
+            watch: None,
+            watch_refused: Vec::new(),
             mark: None,
             history_open: false,
             history_newest_first: true,
@@ -966,6 +981,7 @@ impl App {
     }
     fn select_page(&mut self, page: Page) {
         self.jobs.cancel_views();
+        self.watch = None;
         self.close_detail();
         self.page = page;
         self.search.clear();
@@ -1019,7 +1035,94 @@ impl App {
                     target: self.target(),
                     resource: page.resource(),
                 };
-                self.launch_op(JobKind::Resources, op);
+                if !self.follow_page(&op) {
+                    self.launch_op(JobKind::Resources, op);
+                }
+            }
+        }
+    }
+    /// With API reads and Auto refresh on, follows the page through a watch instead of listing
+    /// it on the 10 s timer. True when a watch covers `op`, running already or just started;
+    /// false leaves the page to the timed list, which also says why the API cannot be used.
+    fn follow_page(&mut self, op: &KubeOp) -> bool {
+        if let Some(current) = &self.watch {
+            if current.op == *op && current.healthy {
+                return true;
+            }
+        }
+        // The old watch (another page, namespace or a failing one) stops here.
+        self.watch = None;
+        if !(self.settings.api_reads && self.auto_refresh) || self.watch_refused.contains(op) {
+            return false;
+        }
+        let Ok(prepared) = kube_native::prepare(op) else {
+            return false;
+        };
+        if !prepared.watchable() {
+            return false;
+        }
+        let aws = self.aws_env("kubectl", &op.kubectl_args());
+        let record = self.jobs.track_api(
+            JobKind::Resources,
+            "kubectl",
+            op.watch_args(),
+            prepared.watch_request_line(),
+        );
+        let ctx = self.ctx.clone();
+        let watch = prepared.watch(aws, move || ctx.request_repaint());
+        self.watch = Some(PageWatch {
+            op: op.clone(),
+            watch,
+            record,
+            healthy: true,
+        });
+        true
+    }
+    /// Applies what the page watch sent since the last frame.
+    fn pump_watch(&mut self) {
+        if self.watch.is_some() && !(self.settings.api_reads && self.auto_refresh) {
+            self.watch = None;
+        }
+        let Some(current) = &self.watch else {
+            return;
+        };
+        for update in current.watch.updates() {
+            let context = self.settings.context.clone();
+            match update {
+                kube_native::Update::Rows(items) => {
+                    if let Some(w) = &mut self.watch {
+                        w.healthy = true;
+                    }
+                    self.health = Some((context, true));
+                    self.set_rows(items, false);
+                    self.note(format!("{} resources loaded", self.rows.len()));
+                }
+                kube_native::Update::Retrying(error) => {
+                    if let Some(w) = &mut self.watch {
+                        w.healthy = false;
+                    }
+                    self.health = Some((context, false));
+                    self.fail(format!("Watching resources: {} (retrying)", error.trim()));
+                }
+                kube_native::Update::Refused(error) => {
+                    if let Some(w) = self.watch.take() {
+                        w.record.end(false);
+                        self.watch_refused.push(w.op);
+                    }
+                    self.say(format!(
+                        "This cluster does not allow watching this list, so it refreshes every 10 s instead: {}",
+                        error.trim()
+                    ));
+                    return;
+                }
+                kube_native::Update::Failed(error) => {
+                    if let Some(w) = self.watch.take() {
+                        w.record.end(false);
+                    }
+                    self.health = Some((context, false));
+                    self.fail(format!("{}: {}", JobKind::Resources.label(), error.trim()));
+                    return;
+                }
             }
         }
     }
@@ -1720,6 +1823,8 @@ impl App {
             self.say("The pending confirmation was cancelled because the cluster changed.");
         }
         self.jobs.cancel_views();
+        self.watch = None;
+        self.watch_refused.clear();
         // The namespace list is not a view job, but it belongs to the cluster being left.
         self.jobs.cancel(|k| k == JobKind::Namespaces);
         self.close_detail();
@@ -1923,6 +2028,7 @@ impl eframe::App for App {
             self.window_size = [size.x, size.y];
         }
         self.poll();
+        self.pump_watch();
         self.pump_streams();
         self.expire_toasts();
         self.handle_shortcuts(ctx);
