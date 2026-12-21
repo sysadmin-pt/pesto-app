@@ -868,16 +868,40 @@ pub fn signal_group(child: &mut Child, signal: libc::c_int) -> bool {
 const WATCHDOG: &str = r#"parent=$PPID; "$@" & child=$!
 while kill -0 "$parent" 2>/dev/null && kill -0 "$child" 2>/dev/null; do sleep 1; done
 kill "$child" 2>/dev/null; wait "$child" 2>/dev/null"#;
-/// A long-running child (log follow, port-forward) whose output is streamed
-/// line by line. Dropping it stops the process.
+/// What produces a [`Stream`]'s output.
+enum Source {
+    /// A child process (kubectl, or the watchdog shell running it).
+    Process(Child),
+    /// Work on a thread of its own, such as a log followed through the Kubernetes API.
+    /// `outcome` is set (to whether it succeeded) when the work returns.
+    Task {
+        cancel: Arc<AtomicBool>,
+        outcome: Arc<Mutex<Option<bool>>>,
+    },
+}
+/// Keeps the last 4 KiB of a stream's output for diagnostics.
+fn keep_tail(tail: &Mutex<String>, line: &str) {
+    let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+    tail.push_str(line);
+    if tail.len() > 4096 {
+        let cut = tail.len() - 4096;
+        let cut = (cut..tail.len())
+            .find(|i| tail.is_char_boundary(*i))
+            .unwrap_or(0);
+        tail.drain(..cut);
+    }
+}
+/// A long-running child (log follow, port-forward) or API task whose output is streamed
+/// line by line. Dropping it stops the process or tells the task to stop.
 pub struct Stream {
-    child: Child,
+    source: Source,
     lines: Receiver<String>,
     /// Tail of the combined output, kept for diagnostics.
     tail: Arc<Mutex<String>>,
     /// Pipe readers still running; output can arrive after the child has exited.
     readers: Arc<AtomicUsize>,
-    /// The child has been waited on; its pid may be reused, so never signal it again.
+    /// The child has been waited on (its pid may be reused, so never signal it again), or
+    /// the task has returned.
     reaped: bool,
     /// Command-history entry; ended with the exit status here, or Cancelled when dropped.
     record: Option<crate::jobs::LiveRecord>,
@@ -934,17 +958,7 @@ impl Stream {
                 while matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
                     let line = String::from_utf8_lossy(&raw).into_owned();
                     raw.clear();
-                    {
-                        let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
-                        tail.push_str(&line);
-                        if tail.len() > 4096 {
-                            let cut = tail.len() - 4096;
-                            let cut = (cut..tail.len())
-                                .find(|i| tail.is_char_boundary(*i))
-                                .unwrap_or(0);
-                            tail.drain(..cut);
-                        }
-                    }
+                    keep_tail(&tail, &line);
                     if tx.send(line).is_err() {
                         break;
                     }
@@ -955,13 +969,60 @@ impl Stream {
             });
         }
         Ok(Self {
-            child,
+            source: Source::Process(child),
             lines,
             tail,
             readers,
             reaped: false,
             record: None,
         })
+    }
+    /// Runs `work` on a thread of its own, streaming each line it passes to `emit`. `emit`
+    /// returns false once the stream is dropped; the flag is set then too, and `work` should
+    /// stop. An error `work` returns becomes the stream's last line, where kubectl's stderr
+    /// would be, and ends the history entry as failed.
+    pub fn task(
+        ctx: &eframe::egui::Context,
+        work: impl FnOnce(&AtomicBool, &dyn Fn(String) -> bool) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        let (tx, lines) = mpsc::sync_channel(1024);
+        let tail = Arc::new(Mutex::new(String::new()));
+        let readers = Arc::new(AtomicUsize::new(1));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = Arc::new(Mutex::new(None));
+        {
+            let (tail, ctx, readers) = (tail.clone(), ctx.clone(), readers.clone());
+            let (cancel, outcome) = (cancel.clone(), outcome.clone());
+            thread::spawn(move || {
+                let emit = |line: String| {
+                    keep_tail(&tail, &line);
+                    let sent = tx.send(line).is_ok();
+                    ctx.request_repaint();
+                    sent
+                };
+                let ok = match work(&cancel, &emit) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        if !cancel.load(Ordering::Relaxed) {
+                            emit(format!("{}\n", error.trim_end()));
+                        }
+                        false
+                    }
+                };
+                // Every line is in the channel before the stream can be seen as ended.
+                *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+                readers.fetch_sub(1, Ordering::Release);
+                ctx.request_repaint();
+            });
+        }
+        Self {
+            source: Source::Task { cancel, outcome },
+            lines,
+            tail,
+            readers,
+            reaped: false,
+            record: None,
+        }
     }
     /// [`Self::drain_into`], plus whether the stream has ended: the child has exited and
     /// both pipes have been read to the end, so the returned text includes the last lines.
@@ -1003,16 +1064,20 @@ impl Stream {
         if self.reaped {
             return false;
         }
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                self.reap(status.success());
+        let ended = match &mut self.source {
+            Source::Process(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(status.success()),
+                Ok(None) => None,
+                Err(_) => Some(false),
+            },
+            Source::Task { outcome, .. } => *outcome.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        match ended {
+            Some(ok) => {
+                self.reap(ok);
                 false
             }
-            Ok(None) => true,
-            Err(_) => {
-                self.reap(false);
-                false
-            }
+            None => true,
         }
     }
     pub fn tail(&self) -> String {
@@ -1039,9 +1104,14 @@ impl Drop for Stream {
         // Stop the whole group (watchdog and program), not just its leader. `signal_group`
         // reports whether the child was still unreaped; on a reaped child the pid may have
         // been reused, so it must not be signalled.
-        if signal_group(&mut self.child, libc::SIGTERM) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        match &mut self.source {
+            Source::Process(child) => {
+                if signal_group(child, libc::SIGTERM) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            Source::Task { cancel, .. } => cancel.store(true, Ordering::Relaxed),
         }
         self.reaped = true;
     }
@@ -2146,6 +2216,65 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
+    /// Drains `stream` until it ends (or 5 s pass) and returns everything it printed.
+    fn drain_to_end(stream: &mut Stream) -> (String, bool) {
+        let mut out = String::new();
+        for _ in 0..250 {
+            if stream.drain_final(&mut out, 1 << 20).1 {
+                return (out, true);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        (out, false)
+    }
+    #[test]
+    fn task_streams_end_like_processes() {
+        let ctx = eframe::egui::Context::default();
+        let mut ok = Stream::task(&ctx, |_, emit| {
+            emit("one\n".into());
+            emit("two".into());
+            Ok(())
+        });
+        assert_eq!(drain_to_end(&mut ok), ("one\ntwo".into(), true));
+        assert!(!ok.running());
+        // A failure becomes the last line, where kubectl's stderr would be.
+        let mut failed = Stream::task(&ctx, |_, emit| {
+            emit("one\n".into());
+            Err("Error from server (NotFound): pods \"x\" not found\n".into())
+        });
+        let (out, ended) = drain_to_end(&mut failed);
+        assert!(ended);
+        assert_eq!(
+            out,
+            "one\nError from server (NotFound): pods \"x\" not found\n"
+        );
+        assert!(failed.tail().contains("NotFound"));
+    }
+    #[test]
+    fn dropping_a_task_stream_tells_the_task_to_stop() {
+        let ctx = eframe::egui::Context::default();
+        let (seen_tx, seen) = mpsc::channel();
+        let mut stream = Stream::task(&ctx, move |cancel, emit| {
+            emit("started\n".into());
+            while !cancel.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            seen_tx.send(()).unwrap();
+            Err("cancelled".into())
+        });
+        let mut out = String::new();
+        for _ in 0..250 {
+            stream.drain_into(&mut out, 1024);
+            if !out.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(out, "started\n");
+        assert!(stream.running());
+        drop(stream);
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
     #[test]
     fn guarded_stream_runs_program_and_stops_on_drop() {
         let ctx = eframe::egui::Context::default();

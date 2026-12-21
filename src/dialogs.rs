@@ -1168,7 +1168,7 @@ impl App {
                             self.save();
                         }
                         ui.label(RichText::new("Overview charts use the Metrics API when this setting is enabled.").size(12.).color(INK_FAINT));
-                        ui.label(RichText::new("Experimental. Resource pages, object YAML, the namespace list and the Pods tab are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
+                        ui.label(RichText::new("Experimental. Resource pages, object YAML, the namespace list, the Pods tab and pod logs (including Follow) are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
                         }
                         SettingsTab::Eks => {
                         eyebrow(ui, "Amazon EKS");
