@@ -168,8 +168,9 @@ struct Settings {
     /// once the context's ARN-named entries are renamed.
     #[serde(default)]
     aws_accounts: std::collections::BTreeMap<String, String>,
-    /// Read resource lists and YAML through the Kubernetes API instead of kubectl (issue #3). The
-    /// history still shows the kubectl command for each read.
+    /// Read resource lists and YAML through the Kubernetes API instead of kubectl (issue #3), and
+    /// run container shells and port forwards over it (issue #13). The history still shows the
+    /// kubectl command for each call, marked API.
     #[serde(default)]
     api_reads: bool,
     /// Bundle id of the browser the AWS console opens in; asked for on first use.
@@ -306,6 +307,8 @@ struct Pending {
     note: Option<String>,
     /// For destructive actions: the name the user must type to proceed.
     confirm_word: Option<String>,
+    /// The pod shell `args` describe, which may run over the Kubernetes API instead.
+    shell: Option<KubeOp>,
 }
 impl Pending {
     fn new(label: &str, program: &'static str, args: Vec<String>) -> Self {
@@ -318,7 +321,14 @@ impl Pending {
             debug_node: None,
             note: None,
             confirm_word: None,
+            shell: None,
         }
+    }
+    /// A pod shell in the embedded terminal; its args are the op's kubectl line.
+    fn shell(label: &str, op: KubeOp) -> Self {
+        let mut pending = Self::kubectl(label, op.kubectl_args()).terminal();
+        pending.shell = Some(op);
+        pending
     }
     fn kubectl(label: &str, args: Vec<String>) -> Self {
         Self::new(label, "kubectl", args)
@@ -346,7 +356,32 @@ struct Forward {
     /// Context the forward was created against; shown so it is not mistaken for the current one.
     context: String,
     address: String,
-    stream: Stream,
+    stream: ForwardRun,
+}
+/// Who serves a port forward: a `kubectl port-forward` process, or Pesto over the API.
+enum ForwardRun {
+    Kubectl(Stream),
+    Api(kube_native::NativeForward),
+}
+impl ForwardRun {
+    fn running(&mut self) -> bool {
+        match self {
+            Self::Kubectl(s) => s.running(),
+            Self::Api(f) => f.running(),
+        }
+    }
+    fn tail(&self) -> String {
+        match self {
+            Self::Kubectl(s) => s.tail(),
+            Self::Api(f) => f.tail(),
+        }
+    }
+    /// Drops output nobody reads; the API path keeps only a short tail itself.
+    fn discard(&self) {
+        if let Self::Kubectl(s) = self {
+            s.discard();
+        }
+    }
 }
 /// A transient message floating bottom-right. Errors stay until dismissed.
 struct Toast {
@@ -1571,18 +1606,57 @@ impl App {
             self.run_confirmed(pending);
         }
     }
+    /// The pod shell over the Kubernetes API, when API calls are on and the context allows it.
+    fn api_shell(
+        &mut self,
+        pending: &Pending,
+        aws: &AwsEnv,
+    ) -> Option<(terminal::Session, String)> {
+        let op = pending.shell.as_ref().filter(|_| self.settings.api_reads)?;
+        let plan = match kube_native::prepare_shell(op) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.say(format!(
+                    "Opening this shell with kubectl instead of the API: {reason}."
+                ));
+                return None;
+            }
+        };
+        let request = plan.request_line();
+        let wake = self.ctx.clone();
+        let remote = plan.start(aws.clone(), move || wake.request_repaint());
+        match terminal::Session::start_remote(remote) {
+            Ok(session) => Some((session, request)),
+            Err(e) => {
+                self.fail(format!("Cannot start terminal: {e}"));
+                None
+            }
+        }
+    }
     fn run_confirmed(&mut self, pending: Pending) {
         if pending.terminal {
             let aws = self.aws_env(pending.program, &pending.args);
-            match terminal::Session::start(&self.ctx, &binary(pending.program), &pending.args, &aws)
-            {
-                Ok(mut session) => {
+            let started = match self.api_shell(&pending, &aws) {
+                Some((session, request)) => Ok((session, Some(request))),
+                None => terminal::Session::start(
+                    &self.ctx,
+                    &binary(pending.program),
+                    &pending.args,
+                    &aws,
+                )
+                .map(|s| (s, None)),
+            };
+            match started {
+                Ok((mut session, api)) => {
                     self.stop_terminal();
-                    session.track(self.jobs.track(
-                        JobKind::Shell,
-                        pending.program,
-                        pending.args.clone(),
-                    ));
+                    let args = pending.args.clone();
+                    session.track(match api {
+                        Some(request) => {
+                            self.jobs
+                                .track_api(JobKind::Shell, pending.program, args, request)
+                        }
+                        None => self.jobs.track(JobKind::Shell, pending.program, args),
+                    });
                     self.terminal = Some(session);
                     self.detail_tab = Tab::Shell;
                     if let Some(node) = pending.debug_node {
@@ -1684,17 +1758,17 @@ impl App {
             return;
         }
         if let Some((name, _)) = self.selected_id() {
-            let mut a = self.selected_base();
-            a.extend([
-                "port-forward".into(),
-                format!("{}/{name}", self.page.resource()),
-                format!("{local}:{remote}"),
-                "--address=127.0.0.1".into(),
-            ]);
+            let op = KubeOp::PortForward {
+                target: self.selected_target(),
+                resource: self.page.resource(),
+                name: name.clone(),
+                local,
+                remote,
+            };
+            let a = op.kubectl_args();
             let aws = self.aws_env("kubectl", &a);
-            match Stream::start("kubectl", a.clone(), &self.ctx, true, &aws) {
-                Ok(mut stream) => {
-                    stream.track(self.jobs.track(JobKind::PortForward, "kubectl", a));
+            match self.start_forward_run(&op, a, &aws) {
+                Ok(stream) => {
                     self.forwards.push(Forward {
                         name,
                         context: if self.settings.context.is_empty() {
@@ -1710,6 +1784,37 @@ impl App {
                 Err(e) => self.fail(e),
             }
         }
+    }
+    /// Starts `op` over the API when API calls are on and the context allows it, otherwise
+    /// as `kubectl port-forward`. Either way the history shows the kubectl line.
+    fn start_forward_run(
+        &mut self,
+        op: &KubeOp,
+        args: Vec<String>,
+        aws: &AwsEnv,
+    ) -> Result<ForwardRun, String> {
+        if self.settings.api_reads {
+            match kube_native::prepare_forward(op) {
+                Ok(plan) => {
+                    let request = plan.request_line();
+                    let wake = self.ctx.clone();
+                    let mut forward = plan.start(aws.clone(), move || wake.request_repaint())?;
+                    forward.track(self.jobs.track_api(
+                        JobKind::PortForward,
+                        "kubectl",
+                        args,
+                        request,
+                    ));
+                    return Ok(ForwardRun::Api(forward));
+                }
+                Err(reason) => self.say(format!(
+                    "Forwarding with kubectl instead of the API: {reason}."
+                )),
+            }
+        }
+        let mut stream = Stream::start("kubectl", args.clone(), &self.ctx, true, aws)?;
+        stream.track(self.jobs.track(JobKind::PortForward, "kubectl", args));
+        Ok(ForwardRun::Kubectl(stream))
     }
     /// Drops everything tied to the current cluster: detail window, shell, logs, forwards and
     /// cached metrics. Callers then set the new cluster or leave the workspace empty.

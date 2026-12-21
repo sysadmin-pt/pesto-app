@@ -1,7 +1,9 @@
 //! Cluster reads described once. [`KubeOp::kubectl_args`] is the command the command strip
 //! and history show, the text Copy puts on the clipboard, and what runs when the read goes
 //! through kubectl. A native API path for the same op must answer what that command would.
-use crate::backend::{kube_args, kube_read_args, pod_log_args, resource_args, ListSelector};
+use crate::backend::{
+    interactive_shell_args, kube_args, kube_read_args, pod_log_args, resource_args, ListSelector,
+};
 use crate::backend::{ALL_NAMESPACES, REQUEST_TIMEOUT};
 
 /// Which kubeconfig, context and namespace a call targets. Empty strings mean kubectl's own
@@ -36,6 +38,21 @@ pub enum KubeOp {
         container: String,
         previous: bool,
         follow: bool,
+    },
+    /// `exec -it <pod> [-c <container>] -- /bin/sh` in the embedded terminal.
+    Shell {
+        target: Target,
+        pod: String,
+        container: String,
+    },
+    /// `port-forward <resource>/<name> L:R --address=127.0.0.1`; `resource` is `pods`,
+    /// `services` or `deployments`.
+    PortForward {
+        target: Target,
+        resource: &'static str,
+        name: String,
+        local: u16,
+        remote: u16,
     },
 }
 
@@ -89,6 +106,31 @@ impl KubeOp {
             } => {
                 let mut a = kube_args(&t.context, &t.config, &t.namespace);
                 a.extend(pod_log_args(pod, container, *previous, *follow));
+                a
+            }
+            Self::Shell {
+                target: t,
+                pod,
+                container,
+            } => {
+                let mut a = kube_args(&t.context, &t.config, &t.namespace);
+                a.extend(interactive_shell_args("pods", pod, container));
+                a
+            }
+            Self::PortForward {
+                target: t,
+                resource,
+                name,
+                local,
+                remote,
+            } => {
+                let mut a = kube_args(&t.context, &t.config, &t.namespace);
+                a.extend([
+                    "port-forward".into(),
+                    format!("{resource}/{name}"),
+                    format!("{local}:{remote}"),
+                    "--address=127.0.0.1".into(),
+                ]);
                 a
             }
         }
@@ -189,6 +231,35 @@ mod tests {
                 follow: true,
             }),
             "--context prod -n web logs api-1 --tail=500 --all-containers=true --prefix --follow"
+        );
+    }
+    #[test]
+    fn shell_and_forward_commands_are_unchanged() {
+        assert_eq!(
+            line(KubeOp::Shell {
+                target: target("/k/config", "web"),
+                pod: "api-1".into(),
+                container: "app".into(),
+            }),
+            "--kubeconfig /k/config --context prod -n web exec -it api-1 -c app -- /bin/sh"
+        );
+        assert_eq!(
+            line(KubeOp::Shell {
+                target: target("", "web"),
+                pod: "api-1".into(),
+                container: String::new(),
+            }),
+            "--context prod -n web exec -it api-1 -- /bin/sh"
+        );
+        assert_eq!(
+            line(KubeOp::PortForward {
+                target: target("", "web"),
+                resource: "services",
+                name: "api".into(),
+                local: 8080,
+                remote: 80,
+            }),
+            "--context prod -n web port-forward services/api 8080:80 --address=127.0.0.1"
         );
     }
 }

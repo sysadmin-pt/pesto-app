@@ -231,6 +231,21 @@ impl Jobs {
         self.live.push((id, end.clone()));
         LiveRecord(end)
     }
+    /// [`Self::track`] for a stream served over the Kubernetes API: the history keeps the
+    /// kubectl line and marks it API, with `request` as its tooltip.
+    pub fn track_api(
+        &mut self,
+        kind: JobKind,
+        program: &str,
+        args: Vec<String>,
+        request: String,
+    ) -> LiveRecord {
+        let record = self.track(kind, program, args);
+        if let Some(last) = self.records.last_mut() {
+            last.api = Some(request);
+        }
+        record
+    }
     /// Copies the end state of every finished [`LiveRecord`] into its history entry.
     fn sync_live(&mut self) {
         let records = &mut self.records;

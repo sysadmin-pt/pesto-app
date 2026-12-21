@@ -1,4 +1,5 @@
-//! Embedded Ghostty VT with a real local PTY. No Ghostty application is launched.
+//! Embedded Ghostty VT with a real local PTY, or with a shell that runs in a pod and talks
+//! over the Kubernetes API ([`RemoteShell`]). No Ghostty application is launched.
 use eframe::egui::{
     self, text::LayoutJob, Color32, EventFilter, FontId, Key, Pos2, Rect, Sense, Stroke,
     TextFormat, Vec2,
@@ -25,6 +26,7 @@ use std::{
     process::{Child, Command, Stdio},
     rc::Rc,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
         Arc, Mutex,
     },
@@ -180,15 +182,44 @@ struct PaintKey {
     origin: (u32, u32),
 }
 
+/// A shell whose bytes travel over channels instead of a local PTY: `kubectl exec` done over
+/// the Kubernetes API. The remote side owns the terminal (its line discipline turns Ctrl-C
+/// into SIGINT), so the session only moves bytes and sizes.
+pub struct RemoteShell {
+    /// Keystrokes and terminal replies, in order.
+    pub input: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// Terminal size changes as (columns, rows).
+    pub resize: tokio::sync::mpsc::UnboundedSender<(u16, u16)>,
+    /// What the remote process prints; whoever sends also wakes the UI.
+    pub output: Receiver<Vec<u8>>,
+    /// One message when the process ends: `Ok` for exit status 0, otherwise the reason.
+    pub exit: Receiver<Result<(), String>>,
+    /// Set when the session goes away; the connection closes.
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Where a session's bytes go.
+enum Link {
+    /// A local child on a PTY; the master is non-blocking.
+    Pty { master: File, child: Child },
+    Remote {
+        input: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        resize: tokio::sync::mpsc::UnboundedSender<(u16, u16)>,
+        exit: Receiver<Result<(), String>>,
+        /// How the process ended, once known.
+        ended: Option<Result<(), String>>,
+        stop: Arc<AtomicBool>,
+    },
+}
+
 pub struct Session {
     terminal: Terminal<'static, 'static>,
     render: RenderState<'static>,
-    master: File,
+    link: Link,
     /// Input the PTY has not accepted yet. The master is non-blocking, so a child that stops
     /// reading fills the kernel buffer and the rest waits here instead of freezing the UI.
     /// Shared with the terminal's reply callback, which queues its answers here too.
     outbox: Rc<RefCell<Vec<u8>>>,
-    child: Child,
     output: Receiver<Vec<u8>>,
     size: (u16, u16),
     error: String,
@@ -204,7 +235,8 @@ pub struct Session {
     /// Shapes from the last build, reused while the render state is clean.
     painted: Vec<egui::Shape>,
     paint_key: Option<PaintKey>,
-    /// The child has been waited on; its pid may be reused, so never signal it again.
+    /// The child has been waited on (its pid may be reused, so never signal it again), or the
+    /// remote process has ended.
     reaped: bool,
     /// Pod name `kubectl debug` announced at the start of its output, filled by the reader.
     debug_pod: Arc<Mutex<Option<String>>>,
@@ -261,8 +293,6 @@ impl Session {
         args: &[String],
         aws: &crate::backend::AwsEnv,
     ) -> Result<Self, String> {
-        let mut terminal = Terminal::new(80, 24).map_err(|e| e.to_string())?;
-        let render = RenderState::new().map_err(|e| e.to_string())?;
         let (mut master_fd, mut slave_fd) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 24,
@@ -312,11 +342,6 @@ impl Session {
         }
         let child = command.spawn().map_err(|e| e.to_string())?;
         let mut reader = master.try_clone().map_err(|e| e.to_string())?;
-        let outbox = Rc::new(RefCell::new(Vec::new()));
-        let replies = Rc::clone(&outbox);
-        terminal
-            .on_pty_write(move |_, bytes| replies.borrow_mut().extend_from_slice(bytes))
-            .map_err(|e| e.to_string())?;
         let (tx, output) = mpsc::sync_channel(64);
         let repaint = ctx.clone();
         let debug_pod = Arc::new(Mutex::new(None));
@@ -359,12 +384,45 @@ impl Session {
             }
             repaint.request_repaint();
         });
+        Self::with_link(Link::Pty { master, child }, output, debug_pod)
+    }
+    /// A session for a shell running in a pod over the Kubernetes API.
+    pub fn start_remote(remote: RemoteShell) -> Result<Self, String> {
+        let RemoteShell {
+            input,
+            resize,
+            output,
+            exit,
+            stop,
+        } = remote;
+        // The remote terminal starts at the size this one starts at.
+        let _ = resize.send((80, 24));
+        let link = Link::Remote {
+            input,
+            resize,
+            exit,
+            ended: None,
+            stop,
+        };
+        Self::with_link(link, output, Arc::new(Mutex::new(None)))
+    }
+    fn with_link(
+        link: Link,
+        output: Receiver<Vec<u8>>,
+        debug_pod: Arc<Mutex<Option<String>>>,
+    ) -> Result<Self, String> {
+        let mut terminal = Terminal::new(80, 24).map_err(|e| e.to_string())?;
+        let render = RenderState::new().map_err(|e| e.to_string())?;
+        let outbox = Rc::new(RefCell::new(Vec::new()));
+        let replies = Rc::clone(&outbox);
+        terminal
+            .on_pty_write(move |_, bytes| replies.borrow_mut().extend_from_slice(bytes))
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             terminal,
             render,
-            master,
+            link,
             outbox,
-            child,
             output,
             size: (80, 24),
             error: String::new(),
@@ -388,20 +446,47 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-    /// True once the child process has exited.
+    /// True once the child process (or the remote shell) has exited.
     pub fn finished(&mut self) -> bool {
         if self.reaped {
             return true;
         }
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                self.reaped = true;
-                if let Some(record) = &self.record {
-                    record.end(status.success());
-                }
-                true
+        let ok = match &mut self.link {
+            Link::Pty { child, .. } => match child.try_wait() {
+                Ok(Some(status)) => status.success(),
+                _ => return false,
+            },
+            Link::Remote { exit, ended, .. } => {
+                let end = match exit.try_recv() {
+                    Ok(end) => end,
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err("the connection to the pod closed".into())
+                    }
+                };
+                let ok = end.is_ok();
+                *ended = Some(end);
+                ok
             }
-            _ => false,
+        };
+        self.reaped = true;
+        if let Some(record) = &self.record {
+            record.end(ok);
+        }
+        true
+    }
+    /// How the session ended, for the line above the terminal; `None` while it runs.
+    fn ended_text(&mut self) -> Option<String> {
+        if !self.finished() {
+            return None;
+        }
+        match &mut self.link {
+            Link::Pty { child, .. } => child.try_wait().ok().flatten().map(|s| s.to_string()),
+            Link::Remote { ended, .. } => Some(match ended {
+                Some(Ok(())) => "exit status: 0".into(),
+                Some(Err(reason)) => reason.clone(),
+                None => "ended".into(),
+            }),
         }
     }
     /// Ties a command-history entry to this session's lifetime.
@@ -416,9 +501,12 @@ impl Session {
             if self.flush_bytes(bytes) {
                 return;
             }
+            let Link::Pty { master, .. } = &self.link else {
+                return;
+            };
             // The kernel's input queue is full and refuses even this byte: do what the line
             // discipline would have done with it.
-            let fd = self.master.as_raw_fd();
+            let fd = master.as_raw_fd();
             unsafe {
                 let group = libc::tcgetpgrp(fd);
                 if group > 0 {
@@ -436,8 +524,12 @@ impl Session {
         let [byte] = bytes else {
             return None;
         };
+        // A remote terminal's own line discipline handles these bytes.
+        let Link::Pty { master, .. } = &self.link else {
+            return None;
+        };
         let mut mode: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut mode) } != 0
+        if unsafe { libc::tcgetattr(master.as_raw_fd(), &mut mode) } != 0
             || mode.c_lflag & libc::ISIG == 0
         {
             return None;
@@ -452,7 +544,11 @@ impl Session {
     }
     /// Writes `bytes` now, all or nothing as far as the PTY allows; false if it accepted none.
     fn flush_bytes(&mut self, bytes: &[u8]) -> bool {
-        match self.master.write(bytes) {
+        let master = match &mut self.link {
+            Link::Pty { master, .. } => master,
+            Link::Remote { input, .. } => return input.send(bytes.to_vec()).is_ok(),
+        };
+        match master.write(bytes) {
             Ok(n) if n == bytes.len() => true,
             Ok(0) | Err(_) => false,
             Ok(n) => {
@@ -464,8 +560,18 @@ impl Session {
     /// Writes as much queued input as the PTY accepts now; the rest stays for a later frame.
     fn flush(&mut self) {
         let mut outbox = self.outbox.borrow_mut();
+        let master = match &mut self.link {
+            Link::Pty { master, .. } => master,
+            Link::Remote { input, .. } => {
+                // The channel takes everything at once; it only fails once the shell is gone.
+                if !outbox.is_empty() && input.send(std::mem::take(&mut *outbox)).is_err() {
+                    self.error = "The shell has ended.".into();
+                }
+                return;
+            }
+        };
         while !outbox.is_empty() {
-            match self.master.write(&outbox) {
+            match master.write(&outbox) {
                 Ok(0) => break,
                 Ok(n) => {
                     outbox.drain(..n);
@@ -741,7 +847,7 @@ impl Session {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        if let Ok(Some(status)) = self.child.try_wait() {
+        if let Some(status) = self.ended_text() {
             ui.label(format!("Session ended: {status}"));
         }
         if !self.error.is_empty() {
@@ -815,8 +921,13 @@ impl Session {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
-            unsafe {
-                libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size);
+            match &self.link {
+                Link::Pty { master, .. } => unsafe {
+                    libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size);
+                },
+                Link::Remote { resize, .. } => {
+                    let _ = resize.send((cols, rows));
+                }
             }
         }
         if response.has_focus() {
@@ -1041,11 +1152,17 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        // The child owns its session/process group; closing the dialog also stops descendants.
-        // Only signal an unreaped child: after `finished` reaped it, the pid may be reused.
-        if crate::backend::signal_group(&mut self.child, libc::SIGHUP) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        match &mut self.link {
+            // The child owns its session/process group; closing the dialog also stops
+            // descendants. Only signal an unreaped child: after `finished` reaped it, the pid
+            // may be reused.
+            Link::Pty { child, .. } => {
+                if crate::backend::signal_group(child, libc::SIGHUP) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            Link::Remote { stop, .. } => stop.store(true, Ordering::Relaxed),
         }
     }
 }
@@ -1069,6 +1186,63 @@ mod tests {
             }
         }
         text
+    }
+    /// A [`RemoteShell`] over plain channels, with the ends a test drives.
+    #[allow(clippy::type_complexity)]
+    fn remote() -> (
+        RemoteShell,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        tokio::sync::mpsc::UnboundedReceiver<(u16, u16)>,
+        mpsc::Sender<Vec<u8>>,
+        mpsc::SyncSender<Result<(), String>>,
+    ) {
+        let (input, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, output) = mpsc::channel();
+        let (exit_tx, exit) = mpsc::sync_channel(1);
+        let shell = RemoteShell {
+            input,
+            resize,
+            output,
+            exit,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        (shell, input_rx, resize_rx, out_tx, exit_tx)
+    }
+    #[test]
+    fn remote_shell_feeds_the_same_terminal_and_passes_keys_through() {
+        let (shell, mut input, mut resize, output, exit) = remote();
+        let stop = shell.stop.clone();
+        let mut session = Session::start_remote(shell).unwrap();
+        assert_eq!(resize.try_recv(), Ok((80, 24)));
+        output.send(b"\x1b[2J\x1b[Hpod$ ".to_vec()).unwrap();
+        assert!(screen_text(&mut session).contains("pod$"));
+        session.send(b"ls\n");
+        // Ctrl-C is a byte for the remote terminal, not a local signal.
+        session.send(&[0x03]);
+        assert_eq!(input.try_recv(), Ok(b"ls\n".to_vec()));
+        assert_eq!(input.try_recv(), Ok(vec![0x03]));
+        assert!(!session.finished());
+        exit.send(Err("command terminated with exit code 2".into()))
+            .unwrap();
+        assert!(session.finished());
+        assert_eq!(
+            session.ended_text().as_deref(),
+            Some("command terminated with exit code 2")
+        );
+        drop(session);
+        assert!(stop.load(Ordering::Relaxed));
+    }
+    #[test]
+    fn remote_shell_that_vanishes_counts_as_failed() {
+        let (shell, _input, _resize, _output, exit) = remote();
+        let mut session = Session::start_remote(shell).unwrap();
+        drop(exit);
+        assert!(session.finished());
+        assert_eq!(
+            session.ended_text().as_deref(),
+            Some("the connection to the pod closed")
+        );
     }
     #[test]
     fn embedded_engine_and_pty_process_interactive_input() {

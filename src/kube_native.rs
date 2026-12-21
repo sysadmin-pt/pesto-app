@@ -1,5 +1,7 @@
 //! Resource lists, single-object YAML and Overview metrics over the Kubernetes API instead of
-//! `kubectl get`/`kubectl top` (issues #3, #8 and #10; see docs/design/native-kube-client.md).
+//! `kubectl get`/`kubectl top` (issues #3, #8 and #10), and pod shells and port forwards
+//! instead of `kubectl exec`/`kubectl port-forward` (issue #13, in [`stream`]); see
+//! docs/design/native-kube-client.md.
 //!
 //! [`prepare`] runs on the UI thread and decides whether a [`KubeOp`] can be answered
 //! natively; anything it cannot handle the way kubectl does falls back to kubectl with a
@@ -94,18 +96,30 @@ const RESOURCES: &[(&str, &str, &str, bool)] = &[
     ),
 ];
 
+mod stream;
 mod yaml;
+pub use stream::{prepare_forward, prepare_shell, NativeForward};
 
 const METRICS: &str = "/apis/metrics.k8s.io/v1beta1";
 
-/// A read the API can answer, with everything read from the kubeconfig.
-pub struct Prepared {
+/// A context the API path can reach the way kubectl would, read from the kubeconfig.
+#[derive(Clone)]
+struct Connection {
     kubeconfig: Kubeconfig,
     context: String,
     /// Exec plugin of the context's user, run by Pesto before the request.
     exec: Option<ExecConfig>,
     /// Identifies the plugin, its inputs and the cached client’s retry policy.
     cache_key: String,
+    /// The target namespace, or the context's own; may be [`ALL_NAMESPACES`].
+    namespace: String,
+    /// kube's default retries; off for the Metrics API, where retrying a 503 hides the error.
+    retry: bool,
+}
+
+/// A read the API can answer, with everything read from the kubeconfig.
+pub struct Prepared {
+    conn: Connection,
     path: String,
     params: ListParams,
     /// Set for a single object (`get <resource>/<name>`), unset for lists and metrics.
@@ -181,6 +195,52 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
             )
         }
     };
+    let metrics = prefix == METRICS;
+    let conn = connect(target, !metrics)?;
+    let namespace = conn.namespace.clone();
+    let path = if !namespaced || namespace == ALL_NAMESPACES {
+        format!("{prefix}/{resource}")
+    } else if is_dns_label(&namespace) {
+        format!("{prefix}/namespaces/{namespace}/{resource}")
+    } else {
+        return Err(format!("{namespace:?} is not a valid namespace name"));
+    };
+    if let Some(name) = &name {
+        if namespaced && namespace == ALL_NAMESPACES {
+            return Err("a single object needs a namespace".into());
+        }
+        // Keep the history path literal. Leave unusual names that need escaping to kubectl.
+        if matches!(name.as_str(), "" | "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        {
+            return Err("unsupported resource name".into());
+        }
+    }
+    let api_version = prefix
+        .strip_prefix("/apis/")
+        .or_else(|| prefix.strip_prefix("/api/"))
+        .unwrap_or(prefix);
+    let params = ListParams::default();
+    let params = match selector {
+        Some(ListSelector::Labels(s)) => params.labels(s),
+        Some(ListSelector::Fields(s)) => params.fields(s),
+        None => params,
+    };
+    Ok(Prepared {
+        params,
+        conn,
+        path,
+        name,
+        kind,
+        api_version,
+        timeout: REQUEST_TIMEOUT,
+    })
+}
+
+/// Reads `target`'s context from the kubeconfig, or says why kubectl must handle it.
+fn connect(target: &crate::kube_op::Target, retry: bool) -> Result<Connection, String> {
     if std::env::vars().any(|(k, v)| {
         ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].contains(&k.to_uppercase().as_str())
             && !v.is_empty()
@@ -239,48 +299,13 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
     } else {
         target.namespace.clone()
     };
-    let path = if !namespaced || namespace == ALL_NAMESPACES {
-        format!("{prefix}/{resource}")
-    } else if is_dns_label(&namespace) {
-        format!("{prefix}/namespaces/{namespace}/{resource}")
-    } else {
-        return Err(format!("{namespace:?} is not a valid namespace name"));
-    };
-    if let Some(name) = &name {
-        if namespaced && namespace == ALL_NAMESPACES {
-            return Err("a single object needs a namespace".into());
-        }
-        // Keep the history path literal. Leave unusual names that need escaping to kubectl.
-        if matches!(name.as_str(), "" | "." | "..")
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
-        {
-            return Err("unsupported resource name".into());
-        }
-    }
-    let api_version = prefix
-        .strip_prefix("/apis/")
-        .or_else(|| prefix.strip_prefix("/api/"))
-        .unwrap_or(prefix);
-    let metrics = prefix == METRICS;
-    let params = ListParams::default();
-    let params = match selector {
-        Some(ListSelector::Labels(s)) => params.labels(s),
-        Some(ListSelector::Fields(s)) => params.fields(s),
-        None => params,
-    };
-    Ok(Prepared {
-        params,
-        cache_key: format!("{}\u{0}{context}\u{0}{exec:?}\u{0}{metrics}", target.config),
+    Ok(Connection {
+        cache_key: format!("{}\u{0}{context}\u{0}{exec:?}\u{0}{retry}", target.config),
         kubeconfig,
         context,
         exec,
-        path,
-        name,
-        kind,
-        api_version,
-        timeout: REQUEST_TIMEOUT,
+        namespace,
+        retry,
     })
 }
 
@@ -342,23 +367,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     Ok(RUNTIME.get_or_init(|| rt))
 }
 
-impl Prepared {
-    /// Answers the read like `kubectl get` would (list JSON or object YAML), or with typed
-    /// usage for the Overview charts, or fails with
-    /// kubectl's wording. Runs on the job's thread and stops when `cancel` is set.
-    pub fn run(self, cancel: &AtomicBool, aws: &AwsEnv) -> Result<JobOutput, String> {
-        let (client, cached) = self.client(cancel, aws)?;
-        match self.read(&client, cancel) {
-            // A cached token the server no longer accepts: get a new one, once, like kubectl.
-            Err(Failure::Unauthorized(_)) if cached => {
-                lock(credentials()).remove(&self.cache_key);
-                let (client, _) = self.client(cancel, aws)?;
-                self.read(&client, cancel).map_err(Failure::into_message)
-            }
-            other => other.map_err(Failure::into_message),
-        }
-    }
-
+impl Connection {
     /// A client for the context, and whether it came from the credential cache.
     fn client(&self, cancel: &AtomicBool, aws: &AwsEnv) -> Result<(kube::Client, bool), String> {
         let generation = backend::aws_session_generation();
@@ -408,7 +417,7 @@ impl Prepared {
             .map_err(|e| format!("Unable to connect to the server: {e}"))?;
         // Retrying a missing Metrics Server (503) can exhaust the deadline
         // and hide the actionable error. Keep normal retries for resource lists.
-        if self.path.starts_with(METRICS) {
+        if !self.retry {
             config.default_retry = false;
         }
         // Building the client starts its connection pool, which needs the runtime.
@@ -428,6 +437,29 @@ impl Prepared {
             );
         }
         Ok((client, false))
+    }
+
+    /// Drops the cached credential, after the server refused it.
+    fn forget(&self) {
+        lock(credentials()).remove(&self.cache_key);
+    }
+}
+
+impl Prepared {
+    /// Answers the read like `kubectl get` would (list JSON or object YAML), or with typed
+    /// usage for the Overview charts, or fails with
+    /// kubectl's wording. Runs on the job's thread and stops when `cancel` is set.
+    pub fn run(self, cancel: &AtomicBool, aws: &AwsEnv) -> Result<JobOutput, String> {
+        let (client, cached) = self.conn.client(cancel, aws)?;
+        match self.read(&client, cancel) {
+            // A cached token the server no longer accepts: get a new one, once, like kubectl.
+            Err(Failure::Unauthorized(_)) if cached => {
+                self.conn.forget();
+                let (client, _) = self.conn.client(cancel, aws)?;
+                self.read(&client, cancel).map_err(Failure::into_message)
+            }
+            other => other.map_err(Failure::into_message),
+        }
     }
 
     /// One object, every page of a list, or both node requests for metrics, under the same
