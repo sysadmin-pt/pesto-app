@@ -12,7 +12,7 @@
 //! reaches an error message. kube only ever sees the resulting token or client certificate.
 use crate::backend::{self, AwsEnv, ListSelector, ALL_NAMESPACES};
 use crate::jobs::JobOutput;
-use crate::kube_op::KubeOp;
+use crate::kube_op::{KubeOp, Target};
 use base64::Engine as _;
 use kube::config::{ExecConfig, ExecInteractiveMode, KubeConfigOptions, Kubeconfig};
 use kube::core::{params::ListParams, Request};
@@ -94,7 +94,9 @@ const RESOURCES: &[(&str, &str, &str, bool)] = &[
     ),
 ];
 
+mod write;
 mod yaml;
+pub use write::{prepare_write, Write};
 
 const METRICS: &str = "/apis/metrics.k8s.io/v1beta1";
 
@@ -114,6 +116,9 @@ pub struct Prepared {
     api_version: &'static str,
     /// [`REQUEST_TIMEOUT`]; shorter in tests.
     timeout: Duration,
+    /// Whether kube may retry a failed request. Off for metrics (a missing Metrics Server
+    /// would use up the deadline) and for changes, which are never sent twice.
+    retry: bool,
 }
 impl Prepared {
     /// `GET <path>`, for the history tooltip.
@@ -181,6 +186,73 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
             )
         }
     };
+    let Resolved {
+        kubeconfig,
+        context,
+        exec,
+        namespace,
+    } = resolve(target)?;
+    let path = if !namespaced || namespace == ALL_NAMESPACES {
+        format!("{prefix}/{resource}")
+    } else if is_dns_label(&namespace) {
+        format!("{prefix}/namespaces/{namespace}/{resource}")
+    } else {
+        return Err(format!("{namespace:?} is not a valid namespace name"));
+    };
+    if let Some(name) = &name {
+        if namespaced && namespace == ALL_NAMESPACES {
+            return Err("a single object needs a namespace".into());
+        }
+        // Keep the history path literal. Leave unusual names that need escaping to kubectl.
+        if matches!(name.as_str(), "" | "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        {
+            return Err("unsupported resource name".into());
+        }
+    }
+    let api_version = prefix
+        .strip_prefix("/apis/")
+        .or_else(|| prefix.strip_prefix("/api/"))
+        .unwrap_or(prefix);
+    let metrics = prefix == METRICS;
+    let params = ListParams::default();
+    let params = match selector {
+        Some(ListSelector::Labels(s)) => params.labels(s),
+        Some(ListSelector::Fields(s)) => params.fields(s),
+        None => params,
+    };
+    Ok(Prepared {
+        params,
+        cache_key: format!(
+            "{}\u{0}{context}\u{0}{exec:?}\u{0}{}",
+            target.config, !metrics
+        ),
+        kubeconfig,
+        context,
+        exec,
+        path,
+        name,
+        kind,
+        api_version,
+        timeout: REQUEST_TIMEOUT,
+        retry: !metrics,
+    })
+}
+
+/// The context a call targets, read from the kubeconfig, with the namespace kubectl would use.
+struct Resolved {
+    kubeconfig: Kubeconfig,
+    context: String,
+    exec: Option<ExecConfig>,
+    /// The target's namespace, or the context's default when the target names none.
+    namespace: String,
+}
+
+/// Reads the kubeconfig for `target`, refusing setups the API path cannot handle the way
+/// kubectl does.
+fn resolve(target: &Target) -> Result<Resolved, String> {
     if std::env::vars().any(|(k, v)| {
         ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].contains(&k.to_uppercase().as_str())
             && !v.is_empty()
@@ -239,48 +311,11 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
     } else {
         target.namespace.clone()
     };
-    let path = if !namespaced || namespace == ALL_NAMESPACES {
-        format!("{prefix}/{resource}")
-    } else if is_dns_label(&namespace) {
-        format!("{prefix}/namespaces/{namespace}/{resource}")
-    } else {
-        return Err(format!("{namespace:?} is not a valid namespace name"));
-    };
-    if let Some(name) = &name {
-        if namespaced && namespace == ALL_NAMESPACES {
-            return Err("a single object needs a namespace".into());
-        }
-        // Keep the history path literal. Leave unusual names that need escaping to kubectl.
-        if matches!(name.as_str(), "" | "." | "..")
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
-        {
-            return Err("unsupported resource name".into());
-        }
-    }
-    let api_version = prefix
-        .strip_prefix("/apis/")
-        .or_else(|| prefix.strip_prefix("/api/"))
-        .unwrap_or(prefix);
-    let metrics = prefix == METRICS;
-    let params = ListParams::default();
-    let params = match selector {
-        Some(ListSelector::Labels(s)) => params.labels(s),
-        Some(ListSelector::Fields(s)) => params.fields(s),
-        None => params,
-    };
-    Ok(Prepared {
-        params,
-        cache_key: format!("{}\u{0}{context}\u{0}{exec:?}\u{0}{metrics}", target.config),
+    Ok(Resolved {
         kubeconfig,
         context,
         exec,
-        path,
-        name,
-        kind,
-        api_version,
-        timeout: REQUEST_TIMEOUT,
+        namespace,
     })
 }
 
@@ -406,9 +441,9 @@ impl Prepared {
         let mut config = rt
             .block_on(kube::Config::from_custom_kubeconfig(kubeconfig, &options))
             .map_err(|e| format!("Unable to connect to the server: {e}"))?;
-        // Retrying a missing Metrics Server (503) can exhaust the deadline
-        // and hide the actionable error. Keep normal retries for resource lists.
-        if self.path.starts_with(METRICS) {
+        // Retrying a missing Metrics Server (503) can exhaust the deadline and hide the
+        // actionable error, and a change must never be sent twice. Lists keep retries.
+        if !self.retry {
             config.default_retry = false;
         }
         // Building the client starts its connection pool, which needs the runtime.

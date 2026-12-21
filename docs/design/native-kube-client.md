@@ -372,6 +372,20 @@ All nine were approved as recommended on 2026-11-22.
 | D8 | Phase 0 as its own PR, or folded into the first slice? | Its own PR: it has no dependencies and locks the log format first. |
 | D9 | Strip the release binary in `release.yml` (unrelated to kube, saves 1.6 MB today). | Yes, keeping a dSYM if crash symbols are wanted. |
 
+### Update, issue #12 (native writes)
+
+Issue #12 asks for apply, diff and delete through the API with server-side apply, which revisits D5.
+The branch `issue/12-native-writes` keeps D5's concern visible instead of hiding it: native changes sit
+behind their own setting, off by default, and turning it on switches Apply, Diff and Dry-run to
+server-side apply **on both paths**, so the preview always matches what Apply does and the command
+shown (`kubectl apply --server-side -f -`) is exactly what is done, natively or by kubectl. Native
+manifests are sent per document as the user's own YAML (`application/apply-patch+yaml`), so the API
+server parses YAML 1.1 values such as `0644` or `yes` exactly as it does for kubectl; Pesto only reads
+`apiVersion`, `kind` and `metadata` to build the URL from the static resource table. Diff is a live
+GET plus a server dry-run apply per document, rendered with the YAML renderer of the read path and a
+unified diff, with Secret values masked as `kubectl diff` does. Delete keeps its unchanged kubectl line
+and sends `propagationPolicy: Background`. Writes disable kube's retries.
+
 ## 12. Implementation branches
 
 Local branches, not pushed. Each is one PR, and they merge in this order:

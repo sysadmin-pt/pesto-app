@@ -23,7 +23,7 @@ use backend::*;
 use cloud::Cloud;
 use eframe::egui::{self, Color32, Vec2};
 use jobs::{JobKind, JobOutput, Jobs};
-use kube_op::{KubeOp, Target};
+use kube_op::{KubeOp, KubeWrite, Target};
 use rows::{Row, SortKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -172,6 +172,10 @@ struct Settings {
     /// history still shows the kubectl command for each read.
     #[serde(default)]
     api_reads: bool,
+    /// Apply with server-side apply, and send apply, diff and delete through the Kubernetes
+    /// API when it can (issue #12). Confirmations show the equivalent kubectl command.
+    #[serde(default)]
+    api_writes: bool,
     /// Bundle id of the browser the AWS console opens in; asked for on first use.
     #[serde(default)]
     console_browser: Option<String>,
@@ -306,6 +310,9 @@ struct Pending {
     note: Option<String>,
     /// For destructive actions: the name the user must type to proceed.
     confirm_word: Option<String>,
+    /// The same change, prepared for the Kubernetes API; `args` stay the equivalent
+    /// kubectl command the dialog shows and the history records.
+    native: Option<kube_native::Write>,
 }
 impl Pending {
     fn new(label: &str, program: &'static str, args: Vec<String>) -> Self {
@@ -318,6 +325,7 @@ impl Pending {
             debug_node: None,
             note: None,
             confirm_word: None,
+            native: None,
         }
     }
     fn kubectl(label: &str, args: Vec<String>) -> Self {
@@ -428,6 +436,8 @@ struct App {
     settings_open: bool,
     settings_tab: dialogs::SettingsTab,
     /// Contexts already told why their reads go through kubectl despite API reads being on.
+    /// Contexts already told that a change went through kubectl instead of the API.
+    api_write_fallback_noted: std::collections::HashSet<String>,
     api_fallback_noted: std::collections::HashSet<String>,
     mark: Option<egui::TextureHandle>,
     history_open: bool,
@@ -540,6 +550,7 @@ impl Default for App {
             settings_open: false,
             settings_tab: Default::default(),
             api_fallback_noted: Default::default(),
+            api_write_fallback_noted: Default::default(),
             mark: None,
             history_open: false,
             history_newest_first: true,
@@ -1597,6 +1608,13 @@ impl App {
                 }
                 Err(error) => self.fail(format!("Cannot start terminal: {error}")),
             }
+        } else if let Some(native) = pending.native {
+            self.start_write(
+                JobKind::Operation,
+                pending.args,
+                pending.input.is_some(),
+                native,
+            );
         } else {
             self.launch(
                 JobKind::Operation,
@@ -1605,6 +1623,50 @@ impl App {
                 pending.input,
             );
         }
+    }
+    /// A change prepared from `op`: through the API when the setting is on and the API can
+    /// make it, otherwise with the kubectl line itself, and the user is told why once per
+    /// context. With the setting off this is today's kubectl command, unchanged.
+    fn pending_write(&mut self, label: &str, op: &KubeWrite, legacy: Vec<String>) -> Pending {
+        if !self.settings.api_writes {
+            return Pending::kubectl(label, legacy).input(op.manifest().map(str::to_owned));
+        }
+        let mut pending =
+            Pending::kubectl(label, op.kubectl_args()).input(op.manifest().map(str::to_owned));
+        match kube_native::prepare_write(op) {
+            Ok(native) => pending.native = Some(native),
+            Err(reason) => self.note_write_fallback(&reason),
+        }
+        pending
+    }
+    fn note_write_fallback(&mut self, reason: &str) {
+        if self
+            .api_write_fallback_noted
+            .insert(self.settings.context.clone())
+        {
+            self.say(format!(
+                "Sending this change with kubectl instead of the API: {reason}."
+            ));
+        }
+    }
+    /// Runs a prepared API change as a job; the history shows the kubectl line, marked API.
+    fn start_write(
+        &mut self,
+        kind: JobKind,
+        args: Vec<String>,
+        input: bool,
+        native: kube_native::Write,
+    ) {
+        let aws = self.aws_env("kubectl", &args);
+        let request = native.request_lines();
+        self.jobs.start_api_with(
+            &self.ctx,
+            kind,
+            ("kubectl", args),
+            input,
+            request,
+            move |flag| native.run(flag, &aws),
+        );
     }
     fn stop_terminal(&mut self) {
         // Read the pod name before the session (and its reader) goes away.
@@ -2408,6 +2470,7 @@ mod tests {
             aws_profiles: Default::default(),
             aws_accounts: Default::default(),
             api_reads: true,
+            api_writes: true,
             console_browser: Some("org.mozilla.firefox".into()),
             console_containers: true,
             container_addon: browser::ContainerAddon::OpenUrlInContainer,
@@ -2419,11 +2482,11 @@ mod tests {
         let loaded: Settings =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((loaded.context.as_str(), loaded.favorites.len()), ("c", 1));
-        assert!(loaded.api_reads);
+        assert!(loaded.api_reads && loaded.api_writes);
         assert_eq!(loaded.tool_paths["kubectl"], "/opt/kubectl");
         // Settings saved before API reads existed load with them off.
         let old: Settings = serde_json::from_str(r#"{"config":"","context":"c"}"#).unwrap();
-        assert!(!old.api_reads);
+        assert!(!old.api_reads && !old.api_writes);
         assert!(old.tool_paths.is_empty());
         assert_eq!(loaded.window_size, Some([1111., 777.]));
         assert_eq!(

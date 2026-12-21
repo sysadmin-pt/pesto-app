@@ -23,7 +23,16 @@ a live-cluster certification or a promise of future features.
   run by Pesto with its usual timeout and cancel. Contexts that use an auth-provider, impersonation,
   a proxy or an interactive plugin keep using kubectl. Overview charts read node and pod usage from
   `metrics.k8s.io` and calculate percentages from node allocatable resources. Logs, shells and
-  changes still run through kubectl.
+  scale/restart still run through kubectl.
+- **Native API changes** (experimental, off by default): with **Apply, diff and delete through the
+  Kubernetes API (server-side apply)** on in Connection settings, Apply YAML, Create resources, Diff
+  and Dry-run use server-side apply (`kubectl apply --server-side`, field manager `kubectl`), and
+  deletes are sent as an API delete with background cascade. Every change is still confirmed with its
+  full kubectl command, and the confirmation also lists the exact API requests. Manifests the API path
+  cannot place the way kubectl does (custom resources and other kinds outside the built-in table,
+  `List` documents, YAML aliases or directives) run that same `--server-side` command with kubectl.
+  Conflicts with other field managers are reported, never forced. Diff masks Secret values like
+  `kubectl diff`.
 
 ## Amazon EKS
 Pesto discovers EKS clusters in every region of an AWS account with its own signed AWS requests

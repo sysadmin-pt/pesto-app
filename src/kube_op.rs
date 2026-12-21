@@ -95,6 +95,73 @@ impl KubeOp {
     }
 }
 
+/// The field manager kubectl uses for `apply --server-side` when `--field-manager` is not
+/// given. Native applies use the same one, so the command shown is exactly what was done.
+pub const SERVER_SIDE_MANAGER: &str = "kubectl";
+
+/// Cluster changes described once, like [`KubeOp`]. [`KubeWrite::kubectl_args`] is the
+/// command the confirmation shows and the history records, and what runs when the change
+/// goes through kubectl; a native API path must do what that command would.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KubeWrite {
+    /// `apply --server-side -f -` with the manifest on stdin; with `dry_run`, the server
+    /// validates and answers without saving anything (`--dry-run=server`).
+    Apply {
+        target: Target,
+        manifest: String,
+        dry_run: bool,
+    },
+    /// `diff --server-side -f -`: the live objects against what applying would make them.
+    Diff { target: Target, manifest: String },
+    /// `delete --wait=false <resource>/<name>`.
+    Delete {
+        target: Target,
+        resource: String,
+        name: String,
+    },
+}
+
+impl KubeWrite {
+    /// The kubectl arguments for this change.
+    pub fn kubectl_args(&self) -> Vec<String> {
+        let t = self.target();
+        let mut a = kube_args(&t.context, &t.config, &t.namespace);
+        match self {
+            Self::Apply { dry_run, .. } => {
+                a.extend(["apply", "--server-side", "-f", "-"].map(String::from));
+                if *dry_run {
+                    a.push("--dry-run=server".into());
+                }
+            }
+            Self::Diff { .. } => {
+                a.extend(["diff", "--server-side", "-f", "-"].map(String::from));
+            }
+            Self::Delete { resource, name, .. } => {
+                a.extend([
+                    "delete".into(),
+                    "--wait=false".into(),
+                    format!("{resource}/{name}"),
+                ]);
+            }
+        }
+        a
+    }
+    pub fn target(&self) -> &Target {
+        match self {
+            Self::Apply { target, .. }
+            | Self::Diff { target, .. }
+            | Self::Delete { target, .. } => target,
+        }
+    }
+    /// The manifest sent on stdin, if the command reads one.
+    pub fn manifest(&self) -> Option<&str> {
+        match self {
+            Self::Apply { manifest, .. } | Self::Diff { manifest, .. } => Some(manifest),
+            Self::Delete { .. } => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +257,40 @@ mod tests {
             }),
             "--context prod -n web logs api-1 --tail=500 --all-containers=true --prefix --follow"
         );
+    }
+
+    #[test]
+    fn write_commands_are_pinned() {
+        let apply = |namespace: &str, dry_run| {
+            line_w(KubeWrite::Apply {
+                target: target("", namespace),
+                manifest: "kind: Pod".into(),
+                dry_run,
+            })
+        };
+        assert_eq!(apply("", false), "--context prod apply --server-side -f -");
+        assert_eq!(
+            apply("web", true),
+            "--context prod -n web apply --server-side -f - --dry-run=server"
+        );
+        assert_eq!(
+            line_w(KubeWrite::Diff {
+                target: target("/k", "web"),
+                manifest: String::new(),
+            }),
+            "--kubeconfig /k --context prod -n web diff --server-side -f -"
+        );
+        // Delete is the command the app has always confirmed.
+        assert_eq!(
+            line_w(KubeWrite::Delete {
+                target: target("", "web"),
+                resource: "deployments".into(),
+                name: "api".into(),
+            }),
+            "--context prod -n web delete --wait=false deployments/api"
+        );
+    }
+    fn line_w(op: KubeWrite) -> String {
+        op.kubectl_args().join(" ")
     }
 }

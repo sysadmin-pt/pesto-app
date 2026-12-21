@@ -358,7 +358,20 @@ impl Jobs {
         request: String,
         task: impl FnOnce(&AtomicBool) -> Result<JobOutput, String> + Send + 'static,
     ) {
-        self.spawn_task(ctx, kind, program, args, false, task);
+        self.start_api_with(ctx, kind, (program, args), false, request, task);
+    }
+    /// [`Jobs::start_api`] for a change; `has_input` marks a manifest sent with it, as the
+    /// strip shows for kubectl's stdin.
+    pub fn start_api_with(
+        &mut self,
+        ctx: &egui::Context,
+        kind: JobKind,
+        (program, args): (&str, Vec<String>),
+        has_input: bool,
+        request: String,
+        task: impl FnOnce(&AtomicBool) -> Result<JobOutput, String> + Send + 'static,
+    ) {
+        self.spawn_task(ctx, kind, program, args, has_input, task);
         if let Some(record) = self.records.last_mut() {
             record.api = Some(request);
         }

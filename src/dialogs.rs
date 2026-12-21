@@ -59,10 +59,38 @@ impl App {
         }
     }
     /// Runs a read-only kubectl command on the edited manifest and shows its output under the editor.
+    /// With API changes on, the preview is the server-side one (`diff --server-side` or
+    /// `apply --server-side --dry-run=server`), matching what Apply will do.
     fn preview_manifest(&mut self, extra: &[&str]) {
+        self.invalidate_preview();
+        if self.settings.api_writes {
+            let target = self.selected_target();
+            let manifest = self.detail.clone();
+            let op = if extra.first() == Some(&"diff") {
+                KubeWrite::Diff { target, manifest }
+            } else {
+                KubeWrite::Apply {
+                    target,
+                    manifest,
+                    dry_run: true,
+                }
+            };
+            match crate::kube_native::prepare_write(&op) {
+                Ok(native) => self.start_write(JobKind::Diff, op.kubectl_args(), true, native),
+                Err(reason) => {
+                    self.note_write_fallback(&reason);
+                    self.launch(
+                        JobKind::Diff,
+                        "kubectl",
+                        op.kubectl_args(),
+                        Some(self.detail.clone()),
+                    );
+                }
+            }
+            return;
+        }
         let mut a = self.selected_base();
         a.extend(extra.iter().map(|s| s.to_string()));
-        self.invalidate_preview();
         self.launch(JobKind::Diff, "kubectl", a, Some(self.detail.clone()));
     }
     /// Switches the inspector tab, loading what the tab shows the first time it is needed.
@@ -592,11 +620,13 @@ impl App {
                 a.extend(["apply".into(), "-f".into(), "-".into()]);
                 match manifest::targets(&self.detail) {
                     Ok(list) if !list.is_empty() => {
-                        self.confirm(
-                            Pending::kubectl("Apply this edited manifest", a)
-                                .input(Some(self.detail.clone()))
-                                .note(manifest_note(&list)),
-                        );
+                        let op = KubeWrite::Apply {
+                            target: self.selected_target(),
+                            manifest: self.detail.clone(),
+                            dry_run: false,
+                        };
+                        let pending = self.pending_write("Apply this edited manifest", &op, a);
+                        self.confirm(pending.note(manifest_note(&list)));
                     }
                     Ok(_) => self.fail("The manifest contains no resources."),
                     Err(e) => self.fail(format!("Cannot apply this YAML: {e}")),
@@ -1013,7 +1043,13 @@ impl App {
                         _ if ns.is_empty() => "Delete this resource permanently".to_owned(),
                         _ => format!("Delete this resource permanently from namespace {ns}"),
                     };
-                    self.confirm(Pending::kubectl(&label, a).type_to_confirm(name));
+                    let op = KubeWrite::Delete {
+                        target: self.selected_target(),
+                        resource: resource.to_owned(),
+                        name: name.to_owned(),
+                    };
+                    let pending = self.pending_write(&label, &op, a);
+                    self.confirm(pending.type_to_confirm(name));
                 });
             });
     }
@@ -1169,6 +1205,18 @@ impl App {
                         }
                         ui.label(RichText::new("Overview charts use the Metrics API when this setting is enabled.").size(12.).color(INK_FAINT));
                         ui.label(RichText::new("Experimental. Resource pages, object YAML, the namespace list and the Pods tab are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
+                        ui.add_space(8.);
+                        if ui
+                            .checkbox(
+                                &mut self.settings.api_writes,
+                                "Apply, diff and delete through the Kubernetes API (server-side apply)",
+                            )
+                            .changed()
+                        {
+                            self.api_write_fallback_noted.clear();
+                            self.save();
+                        }
+                        ui.label(RichText::new("Experimental. Apply, Diff and Dry-run use server-side apply (kubectl apply --server-side), which records field ownership on the server: teams that also run plain kubectl apply on the same objects may see conflicts. Conflicts are reported, never forced. Every change is still confirmed with its full kubectl command; manifests the API path cannot place the way kubectl does run that command with kubectl.").size(12.).color(INK_FAINT));
                         }
                         SettingsTab::Eks => {
                         eyebrow(ui, "Amazon EKS");
@@ -1271,11 +1319,17 @@ impl App {
                         let a = self.manifest_args();
                         match manifest::targets(&self.draft) {
                             Ok(list) if !list.is_empty() => {
-                                self.confirm(
-                                    Pending::kubectl("Create or update these resources", a)
-                                        .input(Some(self.draft.clone()))
-                                        .note(manifest_note(&list)),
-                                );
+                                let mut target = self.target();
+                                // Like manifest_args: no -n, each document keeps its namespace.
+                                target.namespace.clear();
+                                let op = KubeWrite::Apply {
+                                    target,
+                                    manifest: self.draft.clone(),
+                                    dry_run: false,
+                                };
+                                let pending =
+                                    self.pending_write("Create or update these resources", &op, a);
+                                self.confirm(pending.note(manifest_note(&list)));
                             }
                             Ok(_) => self.fail("The manifest contains no resources."),
                             Err(e) => self.fail(format!("Cannot apply this YAML: {e}")),
@@ -1538,6 +1592,27 @@ impl App {
                             .size(12.)
                             .color(INK_FAINT),
                     );
+                }
+                if let Some(native) = &pending.native {
+                    ui.add_space(4.);
+                    ui.label(
+                        RichText::new(
+                            "Sent through the Kubernetes API instead of running kubectl, as:",
+                        )
+                        .size(12.)
+                        .color(INK_FAINT),
+                    );
+                    code_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(native.request_lines())
+                                    .monospace()
+                                    .color(INK_DIM),
+                            )
+                            .wrap(),
+                        );
+                    });
                 }
                 let mut allowed = true;
                 if let Some(word) = &pending.confirm_word {
