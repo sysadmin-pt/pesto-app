@@ -2,7 +2,7 @@
 # Developer-only: regenerate the bundled native archive. End users need no Zig.
 # usage: scripts/rebuild-ghostty.sh [aarch64-apple-darwin | x86_64-apple-darwin]
 # The Apple Silicon archive is built for the host; the Intel one is cross-built. Ghostty sets
-# its own minimum macOS (13.0 at the pinned commit) for both.
+# its own minimum macOS (13.0 at the pinned commit) for both; Pesto requires the same.
 set -eu
 target=${1:-aarch64-apple-darwin}
 case "$target" in

@@ -31,7 +31,7 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       DRAFT: ${{ inputs.draft == true && 'true' || 'false' }}
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       # The signing secrets are loaded in this job, so only ever build a release tag: v* tags
       # can only be created by admins (tag ruleset). A manual run cannot name a branch, a pull
@@ -88,6 +88,10 @@ jobs:
           [ "$(tr ' ' '\n' <<< "$archs" | sort | xargs)" = "arm64 x86_64" ] \
             || { echo "::error::Expected arm64 and x86_64 in the binary, got: $archs"; exit 1; }
           echo "Universal binary: $archs"
+          # Every slice must target the same minimum macOS as the bundled Ghostty archives.
+          minos=$(vtool -show-build target/universal/pesto | awk '$1 == "minos" {print $2}' | sort -u | xargs)
+          [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] \
+            || { echo "::error::Expected minimum macOS $MACOSX_DEPLOYMENT_TARGET in every slice, got: $minos"; exit 1; }
 
       # Runners are Apple Silicon; run the Intel tests under Rosetta when the runner has it.
       - name: Test the Intel build
@@ -238,7 +242,7 @@ jobs:
 
           $GATEKEEPER_NOTE
 
-          Requires macOS 11+ on Apple Silicon or Intel. kubectl and Helm are not bundled;
+          Requires macOS 13+ on Apple Silicon or Intel. kubectl and Helm are not bundled;
           Pesto can download them. Amazon EKS needs no AWS CLI or Granted.
 
           SHA-256: \`$CHECKSUM\`
@@ -302,17 +306,19 @@ jobs:
           tap="$ssh_dir/tap"
           git clone --depth 1 git@github.com:sysadmin-pt/homebrew-tap.git "$tap"
           cask="$tap/Casks/pesto.rb"
-          # Releases are universal: point the cask at the universal DMG and drop the old
-          # Apple Silicon-only requirement (both are no-ops once the cask has them).
+          # Releases are universal and need macOS 13: point the cask at the universal DMG, drop the
+          # old Apple Silicon-only requirement and require Ventura (no-ops once the cask has them).
           sed -i '' -E \
             -e "s/^  version \"[^\"]*\"$/  version \"$VERSION\"/" \
             -e "s/^  sha256 \"[^\"]*\"$/  sha256 \"$CHECKSUM\"/" \
             -e 's/-arm64\.dmg"$/-universal.dmg"/' \
             -e '/^  depends_on arch: :arm64$/d' \
+            -e 's/^  depends_on :macos$/  depends_on macos: :ventura/' \
             "$cask"
           grep -qx "  version \"$VERSION\"" "$cask" && grep -qx "  sha256 \"$CHECKSUM\"" "$cask" \
             && grep -q 'Pesto-#{version}-universal\.dmg"$' "$cask" \
-            || { echo "::error::Could not set version, sha256 and the universal URL in Casks/pesto.rb."; exit 1; }
+            && grep -qx '  depends_on macos: :ventura' "$cask" \
+            || { echo "::error::Could not set version, sha256, the universal URL and macOS 13 in Casks/pesto.rb."; exit 1; }
           if git -C "$tap" diff --quiet; then
             echo "The cask is already at $VERSION."
             exit 0

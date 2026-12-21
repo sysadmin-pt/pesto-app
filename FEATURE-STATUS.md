@@ -52,7 +52,7 @@ profile (through a container add-on you install separately). Profiles with long-
 it through a federation token (the IAM user needs `sts:GetFederationToken`).
 
 ## Known limits
-- macOS only (Apple Silicon and Intel).
+- macOS 13 (Ventura) or later, on Apple Silicon and Intel.
 - Instances of custom resources cannot be browsed yet; CRD definitions can.
 - Metrics show the current moment only, with no history.
 - AWS profiles that use `credential_source` or `web_identity_token_file` are not supported and say so.
