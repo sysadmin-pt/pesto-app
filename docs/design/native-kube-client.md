@@ -384,3 +384,28 @@ Local branches, not pushed. Each is one PR, and they merge in this order:
 | `native-lists` | D2–D4, D6 | The first slice (section 9). Uses kube 5.1 with `client`, `config`, `rustls-tls` and `ring` only, k8s-openapi 0.29 and tokio. It adds 88 crates and 7.9 MB unstripped (6.2 MB stripped with `strip-release`). Behind the setting **Read resource lists through the Kubernetes API**, off by default. Exec plugins run through `backend::run_plugin`. Unsupported setups fall back to kubectl with a note. Tests use a local fake API server and script plugins. Stacked on `kube-op`. |
 
 Before the default changes (D4), the manual test list in section 10 still has to pass against real clusters: EKS through `aws eks get-token`, a kind or minikube cluster, and a context with a client certificate.
+
+### Phase 5 (issue #14): page watches
+
+Done in `src/kube_native/watch.rs` with the raw watch request (D6: no `kube-runtime`). Only
+`futures-core` was named in `Cargo.toml`, a crate already in the tree through kube, for the
+`Stream` trait that reads watch events; it adds no crate. How it behaves:
+
+- Runs only with API reads **and** the page's Auto toggle on. Auto off keeps one list per refresh,
+  as before. Contexts or lists the API path cannot handle keep the kubectl list on the timer.
+- One thread per watched page: paged list, then `?watch=true&allowWatchBookmarks=true&
+  timeoutSeconds=290&resourceVersion=<list>`. The objects are kept by namespace and name (secret
+  payloads stripped on arrival) and the whole list is sent to the UI at most every 500 ms.
+- The server closing the watch resumes from the last event or bookmark version. 410 Gone (as an
+  HTTP answer or an `ERROR` event) lists again. Other failures are reported once and retried
+  after 1, 2, 4 … 30 s. A 401 with a cached exec token renews it once, like the list path.
+- 403 or 405 on the watch request (the list worked) ends the watch and puts that list back on the
+  10 s timer until the cluster changes. 403 or 404 on the list itself is shown like a failed list
+  and the watch stops; the next timed refresh tries again.
+- The history has one live entry, `kubectl … get <res> -o json [--all-namespaces] --watch` (without
+  `--request-timeout`, which would end a kubectl watch after 15 s), marked API with both requests.
+  It is Cancelled when the page, namespace, cluster, Auto or the API setting changes, and Failed
+  when the watch gives up.
+- The 10 s timer keeps running for Overview metrics and for kubectl pages; it does not relist a
+  page whose watch is healthy. A page whose watch is failing is restarted by the timer or Refresh.
+- Not watched yet: the namespace list, the Pods tab, object YAML and Helm.

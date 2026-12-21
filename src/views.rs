@@ -2229,11 +2229,20 @@ impl App {
                 if ghost_icon_button(ui, "Refresh", false, paint_refresh).clicked() {
                     self.refresh()
                 }
+                let hint = if self.settings.api_reads {
+                    "Keep the list live: watch it through the Kubernetes API"
+                } else {
+                    "Refresh automatically"
+                };
                 if toggle_chip(ui, "Auto", self.auto_refresh)
-                    .on_hover_text("Refresh automatically")
+                    .on_hover_text(hint)
                     .clicked()
                 {
                     self.auto_refresh = !self.auto_refresh;
+                    // Start the watch now rather than at the next timed refresh.
+                    if self.auto_refresh && self.settings.api_reads {
+                        self.refresh();
+                    }
                 }
             });
         });

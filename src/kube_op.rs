@@ -93,6 +93,17 @@ impl KubeOp {
             }
         }
     }
+    /// The command a page watch stands for: the list with `--watch`, and without the request
+    /// timeout, which would end a kubectl watch after 15 s.
+    pub fn watch_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = self
+            .kubectl_args()
+            .into_iter()
+            .filter(|a| a != REQUEST_TIMEOUT)
+            .collect();
+        args.push("--watch".into());
+        args
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +148,18 @@ mod tests {
         assert_eq!(
             list("", "web", "namespaces"),
             "--context prod -n web --request-timeout=15s get namespaces -o json"
+        );
+    }
+    #[test]
+    fn watch_commands_drop_the_request_timeout() {
+        let op = KubeOp::List {
+            target: target("", ALL_NAMESPACES),
+            selector: None,
+            resource: "pods",
+        };
+        assert_eq!(
+            op.watch_args().join(" "),
+            "--context prod get pods -o json --all-namespaces --watch"
         );
     }
     #[test]
