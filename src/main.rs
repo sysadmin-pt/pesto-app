@@ -169,9 +169,14 @@ struct Settings {
     #[serde(default)]
     aws_accounts: std::collections::BTreeMap<String, String>,
     /// Read resource lists and YAML through the Kubernetes API instead of kubectl (issue #3). The
-    /// history still shows the kubectl command for each read.
+    /// history still shows the kubectl command for each read. On by default since issue #15:
+    /// see [`Settings::apply_defaults`].
     #[serde(default)]
     api_reads: bool,
+    /// Whether the user set `api_reads` in Settings. Files saved before issue #15 always hold
+    /// `api_reads: false` because it was the default, so only a choice made since then is kept.
+    #[serde(default)]
+    api_reads_chosen: bool,
     /// Bundle id of the browser the AWS console opens in; asked for on first use.
     #[serde(default)]
     console_browser: Option<String>,
@@ -201,6 +206,18 @@ impl Settings {
     }
     /// Loads saved settings. An unreadable file is moved aside, not overwritten.
     fn load_from(path: &std::path::Path) -> (Self, Option<String>) {
+        let (mut settings, problem) = Self::read_from(path);
+        settings.apply_defaults();
+        (settings, problem)
+    }
+    /// Defaults that differ from a field's zero value. API reads are on unless the user turned
+    /// them off in Settings (issue #15).
+    fn apply_defaults(&mut self) {
+        if !self.api_reads_chosen {
+            self.api_reads = true;
+        }
+    }
+    fn read_from(path: &std::path::Path) -> (Self, Option<String>) {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
@@ -2408,6 +2425,7 @@ mod tests {
             aws_profiles: Default::default(),
             aws_accounts: Default::default(),
             api_reads: true,
+            api_reads_chosen: true,
             console_browser: Some("org.mozilla.firefox".into()),
             console_containers: true,
             container_addon: browser::ContainerAddon::OpenUrlInContainer,
@@ -2421,7 +2439,7 @@ mod tests {
         assert_eq!((loaded.context.as_str(), loaded.favorites.len()), ("c", 1));
         assert!(loaded.api_reads);
         assert_eq!(loaded.tool_paths["kubectl"], "/opt/kubectl");
-        // Settings saved before API reads existed load with them off.
+        // Settings saved before API reads existed parse with them off; loading turns them on.
         let old: Settings = serde_json::from_str(r#"{"config":"","context":"c"}"#).unwrap();
         assert!(!old.api_reads);
         assert!(old.tool_paths.is_empty());
@@ -2611,6 +2629,35 @@ mod tests {
             app.confirm.is_none(),
             "commands built for the old cluster are dropped"
         );
+    }
+    #[test]
+    fn api_reads_are_on_by_default_unless_the_user_turned_them_off() {
+        let dir = std::env::temp_dir().join(format!("pesto-test-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let load = |text: Option<&str>| {
+            match text {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            Settings::load_from(&path).0
+        };
+        // A first launch, and files from before API reads existed.
+        assert!(load(None).api_reads);
+        assert!(load(Some(r#"{"config":"","context":"c"}"#)).api_reads);
+        // Files from 0.6.x, where off was the saved default: the new default applies.
+        assert!(load(Some(r#"{"config":"","context":"c","api_reads":false}"#)).api_reads);
+        assert!(load(Some(r#"{"config":"","context":"c","api_reads":true}"#)).api_reads);
+        // A choice made in Settings since then is kept, both ways, across a save.
+        let off = load(Some(
+            r#"{"config":"","context":"c","api_reads":false,"api_reads_chosen":true}"#,
+        ));
+        assert!(!off.api_reads);
+        off.save_to(&path).unwrap();
+        assert!(!Settings::load_from(&path).0.api_reads);
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
     fn unreadable_settings_are_backed_up_without_overwriting_the_previous_backup() {
